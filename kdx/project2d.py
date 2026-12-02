@@ -44,6 +44,9 @@ MUSIC_NAMES = {0: "The game's own"}
 MUSIC_NAMES.update({n: "World %d map music" % n for n in range(1, 10)})
 
 
+# Framework map styles (source/code/framework/worldmap.cpp): one hidden point per map picks the style; none is vanilla.
+# newer turns on pipes between maps: two points named Fw<hh> anywhere in the mod, each a dead end with one route.
+MAP_STYLES = {"nsmbu": None, "wii": "Fy01", "newer": "Fy02"}
 MUSIC_CUSTOM = 100           # music 100-199: custom song CUSTOM_BGM_<music - 100> (nsmbudx-music), hidden point Fn<nn>
 
 
@@ -124,6 +127,33 @@ def music_of(names):
     return 0
 
 
+SPEED_MIN, SPEED_MAX = 0.25, 5.0
+
+
+# The speeds the framework's map-speed hook knows (code/framework/map_speed.cpp, cSpeeds): a path's speed is written
+# as a hidden point Fv<two characters of SPEED_DIGITS> = route row * 16 + index here (point names are 4 characters). routeWn.csv's third column cannot hold it:
+# the game skips that column with a fixed cursor += 3 (0x6017D4F4), so any text there breaks the next row.
+SPEED_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"     # 64 digits: 12 bits in 2
+SPEEDS = (0.25, 0.5, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0)
+
+
+def speed_code(v):
+    """The index in SPEEDS nearest to speed v, or None for normal speed."""
+    v = max(SPEED_MIN, min(SPEED_MAX, float(v or 1.0)))
+    if abs(v - 1.0) < 0.05:
+        return None
+    return min(range(len(SPEEDS)), key=lambda i: abs(SPEEDS[i] - v))
+
+
+def speed_point(row, v):
+    """The hidden point that gives route row `row` (0-based, in routeWn.csv) speed v, or None for normal speed."""
+    c = speed_code(v)
+    if c is None or row > 255:
+        return None
+    v = row * 16 + c
+    return "Fv" + SPEED_DIGITS[v // 64] + SPEED_DIGITS[v % 64]
+
+
 class ProjectError(ValueError):
     pass
 
@@ -152,6 +182,7 @@ class Project:
         self.tileset = tileset
         self.layers = [Layer(n, self.width, self.height) for n in ("Ground", "Paths", "Decoration")]
         self.heights = None      # ground height in world units at each tile corner, (width+1)*(height+1), or None: flat
+        self.cliff_shift = None  # z shift in tiles at each tile corner (a Koopatlas map's walls, koopatlas.cliff_warp)
         self.tiers = None        # island tier per tile (0-3, Koopatlas-style raised islands, kdx.islands), or None
         self.tier_height = DEFAULT_TIER_HEIGHT
         self.theme = "grass"     # cliff look of the islands (kdx.islands.THEMES)
@@ -160,12 +191,14 @@ class Project:
         self.road_colour = ""    # painted roads along the routes ("" = none): Map > Paint roads, or a theme preset
         self.picture = None      # your own drawn/painted map as the ground: {"path"} (kdx.pictures), or None: tiles only
         self.music = 0           # the map's music: 0 the game's own, 1-9 that world's map music (hidden point Fm0n)
+        self.map_style = "nsmbu"  # framework map style: nsmbu (vanilla), wii (hidden point Fy01), newer (Fy02: Fw pipes)
         self.slot_hook = False   # more levels than the save tracks: the framework's slot hook (hidden points Fq/Fr, rules)
         self.partner_names = []  # point names of the world's other map (W5a/W5b...): the slot hook plans both
         self.link_add = []       # junction roads in the next world the castle opens too
         self.link_drop = []      # names the export leaves out of the vanilla way on (not in the next world's map)
         self.depth_stretch = 1.0  # export only: the map is stretched this much front to back (z), so a picture drawn
                                   # for a straight-down view (Koopatlas) keeps its shapes under the game's tilted camera
+        self.tilt = 0.0           # export only: degrees the map is tilted up towards the game's camera (see tilted)
         self.reveal_style = "fade"  # path art: "fade" in at once, or "sweep" along its path (kdx.pictures.reveal_parts)
         self.stickers = []       # images on the map: {"name", "path", "x", "y", "w", "anim", "strip", "speed", "amount"}
         self.model3d = None      # the 3D ground model: a kdx.modelref reference with "offset" (OBJ, DAE, FBX, Wii)
@@ -207,6 +240,9 @@ class Project:
     def rect_cells(self, x0, y0, x1, y1, pattern):
         """Fill a rectangle by repeating the pattern."""
         xa, xb = sorted((x0, x1)); ya, yb = sorted((y0, y1))
+        if callable(pattern):                   # a Koopatlas object: drawn at the rectangle's size (it stretches)
+            grid = pattern(xb - xa + 1, yb - ya + 1)
+            return {(xa + c, ya + r): t for r, row in enumerate(grid) for c, t in enumerate(row)}
         ph, pw = len(pattern), len(pattern[0])
         return {(x, y): pattern[(y - ya) % ph][(x - xa) % pw] for y in range(ya, yb + 1) for x in range(xa, xb + 1)}
 
@@ -306,6 +342,10 @@ class Project:
                 if old in cell:
                     n["row"][col] = cell.replace(old, new)
 
+    def route_speed(self, rid):
+        r = next((r for r in self.routes if r["id"] == rid), None)
+        return float(r.get("speed", 1.0)) if r else 1.0
+
     def add_route(self, a, b, rtype="道"):
         rid = "R%s%s" % (a, b)
         if a not in self.nodes or b not in self.nodes:
@@ -319,7 +359,20 @@ class Project:
         n = self.nodes[pid]
         if "pos" in n:                                           # a point copied from a template at its own place
             return tuple(n["pos"])
-        return (n["x"] * self.tile_size, self.height_at(n["x"], n["y"]) if height is None else height, n["y"] * self.tile_size)
+        return (n["x"] * self.tile_size, self.height_at(n["x"], n["y"]) if height is None else height,
+                (n["y"] + self.shift_at(n["x"], n["y"])) * self.tile_size)
+
+    def shift_at(self, x, y):
+        """The z shift (tiles) the map's walls give a point of the picture (koopatlas.cliff_warp), bilinear; 0 without."""
+        cs = self.cliff_shift
+        if cs is None or len(cs) != (self.width + 1) * (self.height + 1):
+            return 0.0
+        W1 = self.width + 1
+        x, y = max(0.0, min(float(self.width), x)), max(0.0, min(float(self.height), y))
+        i, j = min(int(x), self.width - 1), min(int(y), self.height - 1)
+        fx, fy = x - i, y - j
+        c = lambda a, b: cs[b * W1 + a]
+        return (c(i, j) * (1 - fx) + c(i + 1, j) * fx) * (1 - fy) + (c(i, j + 1) * (1 - fx) + c(i + 1, j + 1) * fx) * fy
 
     # ---- terrain height ------------------------------------------------------------------------------------------------
     def ground_corner(self, i, j):
@@ -447,6 +500,33 @@ class Project:
                 parts.append(q)
         return ObjModel(parts) if parts else None
 
+    def tilted(self, deg=None):
+        """A copy whose ground leans back `deg` degrees towards the game's camera: what the export builds from when tilt is
+        set. Koopatlas (Newer, Kamek/src/koopatlas/camera.cpp) draws a map face-on with an orthographic camera; its depth
+        is all in the painting. Deluxe's map camera looks down at about 30 degrees, so a flat map is foreshortened and
+        drawn in perspective. Tilted by 60 degrees the map faces that camera, so the painting reads as it does in Newer
+        (the look of the NSMBU custom-maps video). A point keeps its distance along the map: z = y cos, height = (rows
+        below it) sin (heights and cliff_shift carry it, so every point, image and road follows)."""
+        import copy as _copy
+        deg = float(self.tilt if deg is None else deg)
+        if not deg:
+            return self
+        q = _copy.deepcopy(self)
+        q._model = None
+        b = math.radians(deg)
+        c, s = math.cos(b), math.sin(b)
+        W1 = self.width + 1
+        old_h = self.heights
+        old_z = self.cliff_shift
+        q.heights = [(old_h[j * W1 + i] if old_h else 0.0) + (self.height - j) * self.tile_size * s
+                     for j in range(self.height + 1) for i in range(W1)]
+        q.cliff_shift = [(j + (old_z[j * W1 + i] if old_z else 0.0)) * c - j
+                         for j in range(self.height + 1) for i in range(W1)]
+        q.tilt = 0.0
+        q.tilt_deg = deg
+        q._planar = not (old_h and any(old_h)) and not (old_z and any(old_z))
+        return q
+
     def stretched(self, k=None):
         """A copy stretched k times front to back (rows, points, images, heights): what the export builds from when
         depth_stretch is set. Newer's Koopatlas draws its maps for a straight-down orthographic camera
@@ -466,9 +546,22 @@ class Project:
             lay.data = [lay.data[r * self.width + x] for r in rows for x in range(self.width)]
         if self.tiers:
             q.tiers = [self.tiers[r * self.width + x] for r in rows for x in range(self.width)]
-        if self.heights is not None:
+        if self.heights is not None or self.cliff_shift is not None:
             W1 = self.width + 1
-            q.heights = [self.corner(i, min(self.height, int(round(j / k)))) for j in range(H + 1) for i in range(W1)]
+            # a corner row of the stretched map samples the original between its rows, so walls stay walls
+            def sample(grid, scale):
+                out = []
+                for j in range(H + 1):
+                    y = min(float(self.height), j / k)
+                    j0 = min(int(y), self.height - 1)
+                    f = y - j0
+                    for i in range(W1):
+                        out.append((grid[j0 * W1 + i] * (1 - f) + grid[(j0 + 1) * W1 + i] * f) * scale)
+                return out
+            if self.heights is not None:
+                q.heights = sample(self.heights, 1.0)
+            if self.cliff_shift is not None:
+                q.cliff_shift = sample(self.cliff_shift, k)
         q.height = H
         for n in q.nodes.values():
             n["y"] = n["y"] * k
@@ -486,6 +579,7 @@ class Project:
             if "position" in o and len(o["position"]) == 3:
                 o["position"] = [o["position"][0], o["position"][1], o["position"][2] * k]
         q.depth_stretch = 1.0
+        q.stretch_factor = k          # textures drawn from stickers keep their own resolution (kdx.pictures)
         return q
 
     def height_at(self, x, y):
@@ -611,9 +705,35 @@ class Project:
         free = (pid for pid in ("Fz%02x" % i for i in range(256)) if pid not in nodes)
         for flag, why in need_flags.items():
             if flag not in carried:
-                add(next(free), "stop", flag, why)
+                q = next(free)
+                add(q, "stop", flag, why)
+                if flag == "W4EnemyD" and "W4Circle" not in carried:
+                    # World 4's Cooligan (0x601B0B88) starts on the W4EnemyD point, steps to its link in slot 2 (the
+                    # neighbour on the +z side), follows points flagged W4Circle and stops when it is next to the
+                    # start again; a lone placeholder had no link there and the game read a null point at load (all
+                    # ten worlds, 2026-12-01). A hidden square, one tile a side, so each point's two links leave by
+                    # different compass ways (the game keeps one link per way, 0x60178558; a triangle cannot):
+                    # start -> south c1 -> east c2 -> north c3 -> west back to the start.
+                    W_, H_ = float(self.width), float(self.height)
+                    y0 = min(sy, H_ - 1.0)
+                    x1 = sx + 1.0 if sx + 1.0 <= W_ else sx - 1.0
+                    c1, c2, c3 = next(free), next(free), next(free)
+                    for c in (c1, c2, c3):
+                        add(c, "stop", "W4Circle", "World 4's Cooligan circle (a hidden square from %s)" % q)
+                    for pid_, (x_, y_) in ((q, (sx, y0)), (c1, (sx, y0 + 1.0)), (c2, (x1, y0 + 1.0)), (c3, (x1, y0))):
+                        nodes[pid_]["x"], nodes[pid_]["y"] = x_, y_
+                    nodes[q]["hidden_links"] = [c1]
+                    nodes[c1]["hidden_links"] = [c2]
+                    nodes[c2]["hidden_links"] = [c3]
+                    nodes[c3]["hidden_links"] = [q]
+        if MAP_STYLES.get(self.map_style):                       # read by the framework's map style (worldmap.cpp)
+            add(MAP_STYLES[self.map_style], "stop", "", "the framework's %s map style" % self.map_style)
         if self.music:                                           # read by the framework's map music hook
             add(music_point(self.music), "stop", "", "the map's music (%s)" % music_label(self.music))
+        for row, r in enumerate(self.routes):                    # read by the framework's map-speed hook (map_speed.cpp)
+            q = speed_point(row, r.get("speed", 1.0))
+            if q and q not in nodes:
+                add(q, "stop", "", "%s moves at %.2fx (framework map-speed hook)" % (r["id"], SPEEDS[speed_code(r["speed"])]))
         if self.slot_hook:                                       # read by the framework's slot hook (course_slots.cpp)
             for pid, why in self.slot_points(slot, nodes, hidden).items():
                 add(pid, "stop", "", why)
@@ -649,7 +769,7 @@ class Project:
         path's walk, then each path bone R<from><to> followed by its walk, then the W points and the placeholders.
         Returns (bone names in order, path list, nodes, hidden) with nodes/hidden as in game_nodes."""
         nodes, hidden = self.game_nodes(slot)
-        path_list = rules.map_paths(self.point_rows(nodes), self.route_rows())
+        path_list = rules.map_paths(self.point_rows(nodes), self.route_rows(nodes))
         on_walk = {p for _, walk in path_list for p in walk}
         order = [p for p in nodes if p[0] in "FK" and p not in on_walk and p not in hidden]
         for path, walk in path_list:
@@ -700,8 +820,14 @@ class Project:
             rows.append(r[:9])
         return rows
 
-    def route_rows(self):
-        return [[r["id"], r["type"], ""] for r in self.routes]
+    def route_rows(self, nodes=None):
+        """routeWn.csv rows. The third column stays empty: the game skips it by a fixed 3 characters (F0311). nodes:
+        the game's nodes (game_nodes): their placeholders' hidden links become routes too (W4's Cooligan circle)."""
+        rows = [[r["id"], r["type"], ""] for r in self.routes]
+        for pid, n in (nodes or {}).items():
+            for q in n.get("hidden_links", ()):
+                rows.append(["R%s%s" % (pid, q), "道", ""])
+        return rows
 
     def check(self, slot=None):
         """The game's rules (kdx.rules) applied to the tables an export would write (placeholders included)."""
@@ -713,10 +839,11 @@ class Project:
             return len(b.getvalue().encode("utf-8"))
         slot = slot or self.slot
         order, path_list, nodes, hidden = self.bone_layout(slot)
-        prow, rrow = self.point_rows(nodes), self.route_rows()
+        prow, rrow = self.point_rows(nodes), self.route_rows(nodes)
         bones = set(order) | rules.connect_bones(self.world)     # the export copies the template's world-link bones
         positions = {pid: tuple(n["pos"]) if "pos" in n else
-                     (n["x"] * self.tile_size, self.height_at(n["x"], n["y"]), n["y"] * self.tile_size) for pid, n in nodes.items()}
+                     (n["x"] * self.tile_size, self.height_at(n["x"], n["y"]),
+                      (n["y"] + self.shift_at(n["x"], n["y"])) * self.tile_size) for pid, n in nodes.items()}
         rep = rules.check(prow, rrow, size(prow), size(rrow), bones, self.world, slot[2:], hidden=set(hidden),
                           bone_order=order, positions=positions, partner_names=self.partner_names)
         rep.errors += rules.path_problems(path_list)
@@ -732,6 +859,7 @@ class Project:
                 "tile_size": self.tile_size, "world": self.world, "variant": self.variant, "link_next": self.link_next, "tileset": self.tileset,
                 "layers": [l.to_json() for l in self.layers], "nodes": self.nodes, "routes": self.routes,
                 **({"heights": self.heights} if self.heights is not None and any(self.heights) else {}),
+                **({"cliff_shift": self.cliff_shift} if self.cliff_shift is not None and any(self.cliff_shift) else {}),
                 **({"tiers": self.tiers, "tier_height": self.tier_height} if self.tiers and any(self.tiers) else {}),
                 **({"theme": self.theme} if self.theme != "grass" else {}),
                 **({"island_round": True} if self.island_round else {}),
@@ -741,7 +869,9 @@ class Project:
                 **({"stickers": [self._relative(s) for s in self.stickers]} if self.stickers else {}),
                 **({"music": self.music} if self.music else {}),
                 **({"slot_hook": True} if self.slot_hook else {}),
+                **({"map_style": self.map_style} if self.map_style != "nsmbu" else {}),
                 **({"depth_stretch": self.depth_stretch} if self.depth_stretch != 1.0 else {}),
+                **({"tilt": self.tilt} if self.tilt else {}),
                 **({"partner_names": self.partner_names} if self.partner_names else {}),
                 **({"link_drop": self.link_drop} if self.link_drop else {}),
                 **({"link_add": self.link_add} if self.link_add else {}),
@@ -811,7 +941,11 @@ class Project:
         p.stickers = [absolute(s) for s in data.get("stickers", [])]
         p.music = int(data.get("music", 0) or 0)
         p.slot_hook = bool(data.get("slot_hook", False))
+        p.map_style = data.get("map_style", "nsmbu") if data.get("map_style") in MAP_STYLES else "nsmbu"
+        cs = data.get("cliff_shift")
+        p.cliff_shift = [float(v) for v in cs] if cs and len(cs) == (p.width + 1) * (p.height + 1) else None
         p.depth_stretch = float(data.get("depth_stretch", 1.0) or 1.0)
+        p.tilt = float(data.get("tilt", 0.0) or 0.0)
         p.partner_names = list(data.get("partner_names", []))
         p.link_drop = list(data.get("link_drop", []))
         p.link_add = list(data.get("link_add", []))

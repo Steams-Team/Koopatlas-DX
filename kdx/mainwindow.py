@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from . import __version__, diagnostics, directions, ground, keyedit, libs, offsets, romfs, rules, theme, yaz0fast
+from . import __version__, assetkit, diagnostics, directions, ground, keyedit, libs, offsets, romfs, rules, theme, yaz0fast
 from .maker2d import WorldMaker
 from .map2d import Map2D
 from .names import Names
@@ -614,10 +614,11 @@ class PropertiesPanel(QtWidgets.QScrollArea):
                                 "'Secret Exit' (nybble 5) set. Koopatlas DX reads the goals back when you save there.")
         self.yaz_btn.clicked.connect(self._open_yaz0moto)
         tf.addRow(self.yaz_btn)
-        self.dir_btn = QtWidgets.QPushButton("Stick directions…")
-        self.dir_btn.setToolTip("Which road each stick direction (↑ → ↓ ←) takes from this point; at a junction every "
-                                "road needs its own direction")
-        self.dir_btn.clicked.connect(lambda: self.current and self.win.directions_dialog(self.current[1]))
+        self.dir_btn = QtWidgets.QPushButton("Stick directions (J)")
+        self.dir_btn.setToolTip("Shows the compass on this point in the 3D view: which road each stick direction "
+                                "(↑ → ↓ ←) takes. Click an arrow to change it; at a junction every road needs its own "
+                                "direction.")
+        self.dir_btn.clicked.connect(lambda: self.current and self.win.show_compass(self.current[1]))
         self.branch_btn = QtWidgets.QPushButton("Branch to another point (junction)…")
         self.branch_btn.setToolTip("A new road from this point to another, leaving in a free direction")
         self.branch_btn.clicked.connect(lambda: self.current and self.win.branch_from(self.current[1]))
@@ -1251,6 +1252,7 @@ class MainWindow(QtWidgets.QMainWindow):
             v.routeMenu.connect(self.route_menu)
         self.view.groundMenu.connect(self.ground_menu)
         self.view.pointMenu.connect(self.point_menu)
+        self.view.compassPick.connect(self.compass_menu)
         for v in (self.view, self.map):
             v.pointClicked.connect(self.select_point)
             v.pointDragged.connect(self.move_point)
@@ -1264,14 +1266,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.undo_group.addStack(self.undo)
         self.undo_group.addStack(self.maker.undo)
         self.undo_group.setActiveStack(self.undo)
+        from .worldmodels import WorldModelsPanel
+        self.models_tab = WorldModelsPanel(self)
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.addTab(self.map, "2D map")
         self.tabs.addTab(self.view, "3D view")
+        self.tabs.addTab(self.models_tab, "World models")
         self.tabs.addTab(self.maker, "World Maker")
-        self.tabs.setTabToolTip(2, "World Maker: make new worlds (2D tiles or your own 3D models)")
-        self.tabs.currentChanged.connect(lambda i: self.undo_group.setActiveStack(self.maker.undo if i == 2 else self.undo))
-        self.tabs.setCurrentIndex(int(self.settings.value("view_tab", 0) or 0))
-        self.tabs.currentChanged.connect(lambda i: self.settings.setValue("view_tab", i))
+        self.tabs.setTabToolTip(2, "World models: move, replace, retexture or add the open world's 3D models "
+                                   "(shown in the 3D view at once, applied on export)")
+        self.tabs.setTabToolTip(3, "World Maker: make new worlds (2D tiles or your own 3D models)")
+        self.tabs.currentChanged.connect(
+            lambda i: self.undo_group.setActiveStack(self.maker.undo if self.tabs.widget(i) is self.maker else self.undo))
+        names = [self.tabs.tabText(i) for i in range(self.tabs.count())]
+        last = self.settings.value("view_tab_name", "") or ""
+        self.tabs.setCurrentIndex(names.index(last) if last in names else
+                                  {0: 0, 1: 1, 2: 3}.get(int(self.settings.value("view_tab", 0) or 0), 0))
+        self.tabs.currentChanged.connect(lambda i: self.settings.setValue("view_tab_name", self.tabs.tabText(i)))
         self.setCentralWidget(self.tabs)
 
         # left: browser
@@ -1414,7 +1425,8 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addSeparator()
         self._act(v, "&2D map", lambda: self.tabs.setCurrentIndex(0), "Ctrl+2")
         self._act(v, "&3D view", lambda: self.tabs.setCurrentIndex(1), "Ctrl+3")
-        self._act(v, "&World Maker", lambda: self.tabs.setCurrentIndex(2), "Ctrl+4")
+        self._act(v, "World &models", lambda: self.tabs.setCurrentWidget(self.models_tab), "Ctrl+M")
+        self._act(v, "&World Maker", lambda: self.tabs.setCurrentWidget(self.maker), "Ctrl+4")
         v.addSeparator()
         panels = v.addMenu("&Panels")
         for d in (self.worlds_dock, self.world_dock, self.props_dock, self.checks_dock, self.log_dock):
@@ -1434,7 +1446,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._act(t, "&Run checks", self.run_checks)
         self._act(t, "Open the game text in your MSBT &editor", self.open_msbt_editor)
         t.addSeparator()
-        self._act(t, "Edit this world's &models…", self.world_models_dialog, "Ctrl+M")
+        self._act(t, "Edit this world's &models", self.world_models_dialog)
         self._act(t, "Port an NSMBW (Wii) &world…", self.port_nsmbw_dialog)
         self._act(t, "&Convert a 3D model (Wii, FBX, DAE, OBJ → DAE, FBX, OBJ)…", self.convert_model_dialog)
         self._act(t, "Copy a &level with its own tilesets…", self.copy_level_dialog)
@@ -1466,15 +1478,16 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
         self.tab_actions = []
         grp = QtWidgets.QActionGroup(self)
-        for i, (icon, text) in enumerate((("map2d", "2D map"), ("view3d", "3D view"), ("maker", "World Maker"))):
-            a = add(icon, text, lambda _=False, k=i: self.tabs.setCurrentIndex(k), "%s (Ctrl+%d)" % (text, i + 2))
+        for i, (icon, text, key) in enumerate((("map2d", "2D map", "Ctrl+2"), ("view3d", "3D view", "Ctrl+3"),
+                                               ("models", "World models", "Ctrl+M"), ("maker", "World Maker", "Ctrl+4"))):
+            a = add(icon, text, lambda _=False, k=i: self.tabs.setCurrentIndex(k), "%s (%s)" % (text, key))
             a.setCheckable(True); grp.addAction(a); self.tab_actions.append(a)
+        self.tab_actions[2].setToolTip("World models (Ctrl+M): move, turn, scale, replace, retexture or add the world's "
+                                       "3D models; export them as DAE/FBX/OBJ")
         self.tab_actions[self.tabs.currentIndex()].setChecked(True)
         self.tabs.currentChanged.connect(lambda i: self.tab_actions[i].setChecked(True))
         tb.addSeparator()
         add("frame", "Frame", self.frame_all, "Frame the whole world (F)")
-        add("models", "Models", self.world_models_dialog, "Edit this world's models: move, turn, scale, export as "
-                                                         "DAE/FBX, replace, retexture (Ctrl+M)")
         add("check", "Checks", self.run_checks, "Run the checks on the world")
         tb.addSeparator()
         for kind, text, col, tip in (
@@ -1491,6 +1504,73 @@ class MainWindow(QtWidgets.QMainWindow):
         self.connect_action.toggled.connect(lambda on: self.maker.chain_box.setChecked(on))
         self.connect_action.setToolTip("New points get a road from the selected point (of the selected route's "
                                        "action, else road), and a new level or stop is unlocked by the level before it.")
+        self.compass_action = tb.addAction("✛ Directions")
+        self.compass_action.setCheckable(True)
+        self.compass_action.setShortcut(QtGui.QKeySequence("J"))
+        self.compass_action.setToolTip("Stick directions (J): in the 3D view, which road the stick (↑ → ↓ ←) takes from "
+                                       "the selected point. Click an arrow to pick its road; Esc hides it.")
+        self.compass_action.toggled.connect(self._toggle_compass)
+        self.view.compassToggled.connect(lambda on: self.compass_action.isChecked() != on and
+                                         self.compass_action.setChecked(on))
+
+    def _toggle_compass(self, on):
+        if on and self.tabs.currentIndex() != 1:
+            self.tabs.setCurrentIndex(1)
+        self.view.set_compass(on)
+        if on and not (self.view.selected and directions.roads_at(self.world, self.view.selected) if self.world else 0):
+            self.statusBar().showMessage("Stick directions: select a point with roads to see where each direction "
+                                         "goes.", 8000)
+
+    def show_compass(self, pid):
+        self.select_point(pid)
+        self.compass_action.setChecked(True)
+
+    def compass_menu(self, pid, dname, pos):
+        """Clicked a compass arrow: pick the road that direction takes from pid."""
+        w = self.world
+        roads = directions.roads_at(w, pid)
+        if not roads:
+            return
+        glyph, word = self.view.STICK[dname]
+        menu = QtWidgets.QMenu(self)
+        head = menu.addAction("Stick %s %s (%s) from %s takes:" % (glyph, word, dname, pid)); head.setEnabled(False)
+        table = directions.compass(w, pid)
+        for rid, _o, h in roads:
+            far = directions.far_end(w, pid, rid)
+            now = ("now %s %s" % self.view.STICK[h] if h else "now a climb (up/down)")
+            a = menu.addAction("%s  (%s, %s)" % (far, rid, now))
+            a.setCheckable(True); a.setChecked(rid in table[dname])
+            a.triggered.connect(lambda _=False, r=rid: self.assign_direction(pid, r, dname))
+        menu.addSeparator()
+        menu.addAction("Show all directions as a table…").triggered.connect(lambda: self.directions_dialog(pid))
+        menu.exec_(pos)
+
+    def assign_direction(self, pid, rid, dname):
+        """Make road rid the one the stick's `dname` takes from pid. A road already leaving that way is swapped into
+        rid's old direction (or the free direction nearest its own bearing), so no two roads share a direction."""
+        w = self.world
+        roads = {r: h for r, _o, h in directions.roads_at(w, pid)}
+        if roads.get(rid) == dname and len(directions.compass(w, pid)[dname]) == 1:
+            return
+        others = [r for r in directions.compass(w, pid)[dname] if r != rid]
+        old = roads.get(rid)
+        far = {r: directions.far_end(w, pid, r) for r in others}
+        self.undo.beginMacro("Stick %s from %s → %s" % (dname, pid, directions.far_end(w, pid, rid)))
+        try:
+            if roads.get(rid) != dname:
+                self.set_direction(pid, self._road_from(pid, rid), dname)
+            for r in others:
+                cur = self._road_from(pid, r)
+                to = old if old and old != dname and not [x for x in directions.compass(w, pid)[old] if x != cur] \
+                    else directions.free_direction(w, pid, w.position(far[r]), exclude=cur)
+                if to:
+                    self.set_direction(pid, cur, to)
+                else:
+                    self.statusBar().showMessage("%s has a road in every direction: %s still leaves %s." % (
+                        pid, far[r], dname), 10000)
+        finally:
+            self.undo.endMacro()
+        self.select_point(pid)
 
     def _build_status(self):
         sb = self.statusBar()
@@ -1717,7 +1797,9 @@ class MainWindow(QtWidgets.QMainWindow):
             root = self.romfs_root()
             extra = model_dir or (romfs.model_dir(root) if root else None)
             if extra and (world.mario is None or world.look is None):
-                world.load_offsets(extra)
+                # only what the opened folder lacks: test mod 14 has its own MarioOffset table but no LookOffset one,
+                # and the game's MarioOffset table replaced the mod's ("Records with no point: Fc01, F032..." on export)
+                world.load_offsets(extra, missing_only=True)
             names_file = names_path or (romfs.names_archive(root, self.settings.value("language", "USen") or "USen") if root else None) \
                 or self._find_names(folder)
             if names_file and (self.names is None or self.names.source is None or str(self.names.source) != str(names_file)):
@@ -1737,6 +1819,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.undo.clear()
         self.view.set_world(world, scene)
         self.map.set_world(world, scene)
+        self.models_tab.set_world(world)
         self.world_dock.raise_()
         self._fill_tree()
         self._fill_models()
@@ -1992,8 +2075,11 @@ class MainWindow(QtWidgets.QMainWindow):
         opener = self._opener_before(prev) if (prev and kind in ("level", "stop", "toad", "pipe")) else None
         old_row = list(w.row_of(opener)) if opener else None
         rid = "R%s%s" % (prev, pid) if prev else None
+        ring = self._level_ring(pid, pos) if kind == "level" else None
 
         def do():
+            if ring is not None:
+                w.model_edits.setdefault("add", []).append(ring)
             w.add_point(pid, pos)
             if kind == "stop":
                 w.set_point_cell(pid, 2, "stop")
@@ -2008,8 +2094,16 @@ class MainWindow(QtWidgets.QMainWindow):
             w.remove_point(pid)
             if opener:
                 w.row_of(opener)[:] = old_row
-        self.undo.push(EditCommand("Add %s %s" % (self.KIND_TEXT[kind], pid), do, undo,
-                                   self._after_edit(refresh_markers=True, refresh_tree=True)))
+            if ring is not None and ring in w.model_edits.get("add", []):
+                w.model_edits["add"].remove(ring)
+        after = self._after_edit(refresh_markers=True, refresh_tree=True)
+
+        def after_all():
+            after()
+            if ring is not None:
+                self.models_tab.sync()
+                self.view.refresh_model_edits()
+        self.undo.push(EditCommand("Add %s %s" % (self.KIND_TEXT[kind], pid), do, undo, after_all))
         self.select_point(pid)
         warn = ""
         if prev:
@@ -2265,7 +2359,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                     lambda b: b != pid and self.add_route("R%s%s" % (pid, b))))
         menu.addAction("Branch to another point (junction)…").triggered.connect(lambda: self.branch_from(pid))
         if len(directions.roads_at(self.world, pid)) >= 2:
-            menu.addAction("Stick directions…").triggered.connect(lambda: self.directions_dialog(pid))
+            menu.addAction("Stick directions (J)").triggered.connect(lambda: self.show_compass(pid))
         if pid in self.world.new_bones:
             menu.addSeparator()
             menu.addAction("Delete %s" % pid).triggered.connect(lambda: self.delete_point(pid))
@@ -3106,6 +3200,24 @@ class MainWindow(QtWidgets.QMainWindow):
         except OSError as e:
             QtWidgets.QMessageBox.warning(self, "Could not start the MSBT editor", str(e))
 
+    def _level_ring(self, pid, pos):
+        """The added object for a level ring under a new level (Preferences: "Add a ring under new levels"), or None:
+        World 1's own ring (mtCourseRing) standing on the point, as the game's levels have."""
+        if self.settings.value("auto_level_ring", False, type=bool) is not True:
+            return None
+        root = self.romfs_root()
+        try:
+            dae = assetkit.course_ring(romfs.model_dir(root)) if root else None
+        except Exception as e:                                # the point is still added
+            self.statusBar().showMessage("No level ring: %s" % e, 8000)
+            return None
+        if dae is None:
+            self.statusBar().showMessage("No level ring: set the game romfs folder (World 1's ring) in Preferences.", 8000)
+            return None
+        x, y, z = (float(c) for c in pos)
+        return {"name": "Ring %s" % pid, "path": str(dae), "z_up": False, "position": [x, y - 2.0, z],
+                "rotation": [0.0, 0.0, 0.0], "scale": 1.0, "origin": [0.0, 0.0, 0.0]}
+
     def preferences_dialog(self):
         d = QtWidgets.QDialog(self)
         d.setWindowTitle("Preferences")
@@ -3118,6 +3230,11 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Game text archive (CommonMsg_*.szs)", names)
         f.addRow("MSBT editor (folder or .exe)", editor)
         f.addRow("Mod folder (SD card root or a staging folder)", mod)
+        ring = QtWidgets.QCheckBox("Add a ring under new levels")
+        ring.setToolTip("Right-click > Add here > Level also puts World 1's level ring (an added model, see the World "
+                        "models tab) under the new level.")
+        ring.setChecked(self.settings.value("auto_level_ring", False, type=bool))
+        f.addRow("New levels", ring)
         f.addRow(QtWidgets.QLabel(libs.summary(self.lib_report)))
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
@@ -3125,6 +3242,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if d.exec_():
             for key, ed in (("names_szs", names), ("msbt_editor", editor), ("mod_root", mod)):
                 self.settings.setValue(key, ed.text().strip())
+            self.settings.setValue("auto_level_ring", ring.isChecked())
             root = romfs.normalize(romfs_edit.text().strip())
             if root:
                 self.set_romfs(root, self.settings.value("language", "USen") or "USen")
@@ -3182,6 +3300,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not quiet:
             note = "" if (fast or compressor) else ("\n\nFastYZ could not be loaded, so the archive was saved without compression "
                                                     "(valid, but larger).")
+            note += "".join("\n\n" + n for n in getattr(self.world, "export_notes", []))
             QtWidgets.QMessageBox.information(self, "Exported", "Written:\n" + "\n".join(str(p) for p in written) +
                                               "\n\nThe files you opened were not changed. Not tested in game yet: try it on a "
                                               "backup first." + note)
@@ -3213,22 +3332,13 @@ class MainWindow(QtWidgets.QMainWindow):
         e.accept()
 
     def world_models_dialog(self):
-        """Tools > Edit this world's models: shapes taken out, textures replaced, objects added (applied on export)."""
-        if not self.world:
-            QtWidgets.QMessageBox.information(self, "World models", "Open a world first (Worlds panel or File > Open).")
-            return
-        import copy
-        from .worldmodels import WorldModelsDialog
-        w = self.world
-        dlg = WorldModelsDialog(w, self)
-        if dlg.exec_() != QtWidgets.QDialog.Accepted or dlg.edits == w.model_edits:
-            return
-        old, new = copy.deepcopy(w.model_edits), copy.deepcopy(dlg.edits)
+        """Tools > Edit this world's models: the World models tab (kdx.worldmodels)."""
+        self.tabs.setCurrentWidget(self.models_tab)
 
-        def setv(v):
-            w.model_edits = copy.deepcopy(v)
-        self.undo.push(EditCommand("Edit world models", lambda: setv(new), lambda: setv(old), self._after_edit()))
-        self.statusBar().showMessage("World models edited: applied when you export the world.", 8000)
+    def model_edits_changed(self, shapes=None):
+        """After a World models change (or its undo): the 3D view shows the edits, checks and title follow."""
+        self.view.refresh_model_edits(shapes)
+        self._after_edit()()
 
     def copy_level_dialog(self):
         """Tools > Copy a level: a level archive (Course/<w>-<n>.sarc) copied into a mod under another number, its own
@@ -3327,7 +3437,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         QtWidgets.QApplication.restoreOverrideCursor()
         self.maker.open(str(path))
-        self.tabs.setCurrentIndex(2)
+        self.tabs.setCurrentWidget(self.maker)
         QtWidgets.QMessageBox.information(self, "Port an NSMBW world", "Saved %s\n\n- %s" % (path, "\n- ".join(notes)))
 
     def convert_model_dialog(self):

@@ -177,6 +177,53 @@ def _color_block(blocks, four_colour):
     return np.take_along_axis(pal, idx[..., None].astype(np.int64).repeat(4, -1), 1).astype(np.uint8)
 
 
+def encode_bc1a(rgba, cut=128):
+    """(h, w, 4) uint8 -> BC1 blocks with 1-bit alpha (punch-through): a block with any pixel under `cut` alpha uses
+    BC1's 3-colour mode, whose index 3 is transparent black; the others use encode_bc1's 4-colour mode. For cut-out
+    (mask) textures: 4 bits a pixel instead of RGBA8's 32, decoded by the GPU as BC1_UNORM."""
+    img = np.asarray(rgba)
+    h, w = img.shape[:2]
+    if h % 4 or w % 4:
+        raise TextureError("BC1 needs sides that are multiples of 4 (got %dx%d)." % (w, h))
+    opaque = np.frombuffer(encode_bc1(img), np.uint8).reshape(-1, 8).copy()
+    px = img.reshape(h // 4, 4, w // 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(-1, 16, 4).astype(np.float32)
+    clear = px[:, :, 3] < cut
+    holes = clear.any(axis=1)
+    if not holes.any():
+        return opaque.tobytes()
+    sub = px[holes]
+    sc = clear[holes]
+    w8 = (~sc).astype(np.float32)[:, :, None]
+    n = np.maximum(w8.sum(axis=1), 1.0)
+    mean = (sub[:, :, :3] * w8).sum(axis=1) / n
+    lo = np.where(w8 > 0, sub[:, :, :3], 1e9).min(axis=1)
+    hi = np.where(w8 > 0, sub[:, :, :3], -1e9).max(axis=1)
+    lo = np.where(np.isfinite(lo) & (lo < 1e8), lo, mean)
+    hi = np.where(np.isfinite(hi) & (hi > -1e8), hi, mean)
+
+    def q565(col):
+        r = np.clip(np.rint(col[:, 0] * 31 / 255), 0, 31).astype(np.uint32)
+        g = np.clip(np.rint(col[:, 1] * 63 / 255), 0, 63).astype(np.uint32)
+        b = np.clip(np.rint(col[:, 2] * 31 / 255), 0, 31).astype(np.uint32)
+        return (r << 11) | (g << 5) | b
+    c0, c1 = q565(lo), q565(hi)                      # 3-colour mode needs c0 <= c1
+    swap = c0 > c1
+    c0, c1 = np.where(swap, c1, c0), np.where(swap, c0, c1)
+    a, b = _rgb565(c0).astype(np.float32), _rgb565(c1).astype(np.float32)
+    pal = np.stack([a, b, (a + b) // 2], axis=1)
+    d = ((sub[:, :, None, :3] - pal[:, None, :, :]) ** 2).sum(-1)
+    idx = d.argmin(axis=2).astype(np.uint32)
+    idx[sc] = 3
+    bits = (idx << (2 * np.arange(16, dtype=np.uint32))).sum(axis=1, dtype=np.uint64).astype(np.uint32)
+    blk = np.empty((len(sub), 8), np.uint8)
+    blk[:, 0], blk[:, 1] = c0 & 255, c0 >> 8
+    blk[:, 2], blk[:, 3] = c1 & 255, c1 >> 8
+    for k in range(4):
+        blk[:, 4 + k] = (bits >> (8 * k)) & 255
+    opaque[holes] = blk
+    return opaque.tobytes()
+
+
 def decode_bc1(blocks):
     return _color_block(blocks, False)
 
@@ -221,6 +268,55 @@ def encode_bc1(rgba):
     out[:, 2], out[:, 3] = c1 & 255, c1 >> 8
     for k in range(4):
         out[:, 4 + k] = (bits >> (8 * k)) & 255
+    return out.tobytes()
+
+
+def bleed(rgba):
+    """(h, w, 4) uint8 -> a copy whose fully clear pixels take the colour of the nearest visible ones (push-pull over a
+    2x2 pyramid); alpha and visible pixels unchanged. Clear pixels of a PNG are usually black, and the GPU's bilinear
+    filter mixes them into the edge (the black fringes round the Newer port's trees and path art, 2026-12-01)."""
+    img = np.array(rgba, np.uint8)
+    vis = img[..., 3] > 0
+    if vis.all() or not vis.any():
+        return img
+
+    def fill(c, w):
+        h_, w_ = w.shape
+        if h_ <= 1 and w_ <= 1:
+            return c / np.maximum(w, 1e-6)[..., None]
+        ph, pw = h_ % 2, w_ % 2
+        c2 = np.pad(c, ((0, ph), (0, pw), (0, 0)))
+        w2 = np.pad(w, ((0, ph), (0, pw)))
+        C = c2[0::2, 0::2] + c2[1::2, 0::2] + c2[0::2, 1::2] + c2[1::2, 1::2]
+        W = w2[0::2, 0::2] + w2[1::2, 0::2] + w2[0::2, 1::2] + w2[1::2, 1::2]
+        up = np.repeat(np.repeat(fill(C, W), 2, 0), 2, 1)[:h_, :w_]
+        return np.where((w > 0)[..., None], c / np.maximum(w, 1e-6)[..., None], up)
+    w = vis.astype(np.float32)
+    col = fill(img[..., :3].astype(np.float32) * w[..., None], w)
+    img[~vis, :3] = np.clip(np.rint(col[~vis]), 0, 255).astype(np.uint8)
+    return img
+
+
+def encode_bc3(rgba):
+    """(h, w, 4) uint8, sides multiples of 4 -> BC3 blocks (16 bytes: a BC4 alpha block, then a BC1 colour block):
+    smooth alpha at 8 bits a pixel. Bleed the image first (bleed) so the edge colours stay clean."""
+    img = np.asarray(rgba)
+    h, w = img.shape[:2]
+    if h % 4 or w % 4:
+        raise TextureError("BC3 needs sides that are multiples of 4 (got %dx%d)." % (w, h))
+    colour = np.frombuffer(encode_bc1(img), np.uint8).reshape(-1, 8)
+    a = img[..., 3].reshape(h // 4, 4, w // 4, 4).transpose(0, 2, 1, 3).reshape(-1, 16).astype(np.int32)
+    e0, e1 = a.max(axis=1), a.min(axis=1)              # e0 > e1: the 8-value mode
+    span = np.maximum(e0 - e1, 1)
+    k = np.rint((e0[:, None] - a) * 7.0 / span[:, None]).astype(np.int64)      # 0 = e0 ... 7 = e1
+    idx = np.where(k == 0, 0, np.where(k == 7, 1, k + 1))
+    idx[e0 == e1] = 0
+    bits = (idx.astype(np.uint64) << (np.uint64(3) * np.arange(16, dtype=np.uint64))).sum(axis=1, dtype=np.uint64)
+    out = np.empty((len(a), 16), np.uint8)
+    out[:, 0], out[:, 1] = e0, e1
+    for j in range(6):
+        out[:, 2 + j] = ((bits >> np.uint64(8 * j)) & np.uint64(255)).astype(np.uint8)
+    out[:, 8:] = colour
     return out.tobytes()
 
 

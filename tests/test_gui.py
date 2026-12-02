@@ -296,6 +296,35 @@ off = win.world.mario_record("W101").vector
 check("View from this camera puts the 3D eye at point + camera offset", abs(v.distance - _m.sqrt(sum(c * c for c in off))) < 1e-3
       and all(abs(a - b) < 1e-3 for a, b in zip(v.target, win.world.position("W101"))))
 
+# ------------------------------------------------------------------ the World models tab (next to the 3D view)
+check("World models is a tab right after the 3D view (no separate window), World Maker after it",
+      [win.tabs.tabText(i) for i in range(win.tabs.count())] == ["2D map", "3D view", "World models", "World Maker"])
+win.world_models_dialog()
+for _ in range(6):
+    app.processEvents()
+wm = win.models_tab
+check("Tools > Edit this world's models opens the tab, loaded with the world's shapes",
+      win.tabs.currentWidget() is wm and wm.world is win.world and len(wm.shapes) > 100, len(wm.shapes))
+check("...with Select (Q), Move, Turn and Scale modes", list(wm.mode_buttons) == ["select", "move", "turn", "scale"])
+n0 = win.undo.index()
+victim = next(s for m, s, _t, _p in wm.shapes if m == "CS_W1_World" and "dokan" in s)
+wm.view.selected = ("shape", "CS_W1_World", victim)
+wm._delete_selected()
+check("taking a shape out is one step on the main window's undo stack", win.undo.index() == n0 + 1
+      and ["CS_W1_World", victim] in win.world.model_edits["remove"] and win.world.unsaved, win.undo.index())
+check("...and the 3D view drops it at once (no OK needed)", "CS_W1_World" in win.view._edited_models)
+win.undo.undo()
+check("...undo brings it back in the 3D view too", "CS_W1_World" not in win.view._edited_models
+      and not win.world.model_edits["remove"])
+m1 = wm._shape_matrix("CS_W1_World", victim).copy(); m1[1, 3] += 300.0
+wm._dragged(("shape", "CS_W1_World", victim), m1)
+check("moving a shape shows in the 3D view (its moved copy is drawn)",
+      ("CS_W1_World" + win.view.EDITS) in win.view.textured or ("CS_W1_World" + win.view.EDITS) in win.view.meshes)
+win.undo.undo()
+win.tabs.setCurrentIndex(1)
+for _ in range(3):
+    app.processEvents()
+
 win.tabs.setCurrentIndex(0); app.processEvents()
 win.select_point("W101")
 x0 = win.world.position("W101")[0]
@@ -328,7 +357,7 @@ check("right-drag pans the 2D map (this crashed before)", c1.x() > c0.x() + 5 an
 m.fit_all()
 
 # ------------------------------------------------------------------ the World Maker
-win.tabs.setCurrentIndex(2)
+win.tabs.setCurrentWidget(win.maker)
 for _ in range(4):
     app.processEvents()
 mk = win.maker
@@ -909,6 +938,34 @@ if _kpfile.exists():
     mk.undo.setClean()
 else:
     print("SKIP Koopatlas import test (no Newer map in Next Update)")
+# Koopatlas tilesets in the World Maker, Koopatlas objects that stretch, path speeds
+from kdx import tileset as _tsmod
+_kps = _tsmod.koopatlas_textures(_newer) if "_newer" in globals() else []
+if _kps:
+    mk.use_tileset(_kps[0][1])
+    check("Koopatlas tileset: a Newer Maps/Texture set loads as 512 tiles", mk.tileset.count == 512 and
+          mk.project.tileset == _kps[0][1], mk.tileset_label.text())
+else:
+    print("SKIP Koopatlas tileset test (no NewerSMBW Riivolution folder)")
+mk.new_project(confirm=False, width=20, height=14)
+_ts = mk.tileset
+_ts.objects = [([[1, 2, 3], [9, 10, 11], [17, 18, 19]], 3, 3, 1)]
+mk._fill_objects(); mk.palette.select_object(0)
+_cells = mk.project.rect_cells(0, 0, 4, 3, mk.palette.rect_pattern())
+check("...a Koopatlas object dragged with Rectangle stretches: edges stay, the middle repeats",
+      [_cells[(x, 0)] for x in range(5)] == [1, 2, 2, 2, 3] and [_cells[(0, y)] for y in range(4)] == [1, 9, 9, 17])
+mk.palette.select_tile(4)
+check("...picking a tile drops the object", mk.palette.obj is None and mk.palette.pattern() == [[4]])
+_ts.objects = []
+pj = mk.project
+pj.add_node("start", 2.5, 2.5); _f = pj.add_node("stop", 6.5, 6.5); _rid = pj.add_route("W1M0", _f)
+mk.set_route_speed(_rid, 2.0)
+_nodes, _hid = pj.game_nodes()
+check("Path speed: a 2x path becomes a hidden point Fv<2 digits> for the map-speed hook; routeWn's 3rd column stays empty",
+      "Fv0A" in _hid and pj.route_rows()[0][2] == "", (list(_hid), pj.route_rows()))
+mk.undo.undo()
+check("...undo puts it back to normal speed", "speed" not in pj.routes[0] and not any(k.startswith("Fv") for k in pj.game_nodes()[1]))
+mk.undo.setClean()
 # right-click a point: change it into what this world needs
 mk.new_project(confirm=False, width=20, height=14)
 pj = mk.project
@@ -948,7 +1005,7 @@ if export2d.engine_status()[0] and (dump_romfs / "Model").exists():
     check("the exported world opens in Koopatlas DX's own editor, with the walk on to World 2 and the hidden placeholders",
           win.open_world(str(written[0])) and win.world.point_ids == ["W1M0", "W101", "W102", "W1T0", "W1C0", "F191", "F193", "F195", "F19a", "F19b", "W1S0", "Fz00", "Fz01", "Fz02"],
           win.world.point_ids if win.world else None)
-    win.tabs.setCurrentIndex(2)
+    win.tabs.setCurrentWidget(win.maker)
 else:
     print("SKIP export dialog test (no .NET runtime or no ROMFS test dump)")
 # phase 7 controls: slot hook, custom map music, rounded islands, theme preset, painted roads

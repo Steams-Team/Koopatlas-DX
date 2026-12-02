@@ -1,0 +1,47 @@
+{
+ "id": "generic",
+ "label": "Generic cliff (sample .blend)",
+ "world": "",
+ "length": 2.0,
+ "height": 2.0,
+ "cap_z": -0.47182780504226685,
+ "top_repeat": 200.0,
+ "top_color": [
+  0.25,
+  0.62,
+  0.23
+ ],
+ "top_texture": "top.png",
+ "layers": [
+  {
+   "name": "wall",
+   "texture": "layer0.png",
+   "color": [
+    0.55,
+    0.35,
+    0.2
+   ],
+   "mode": "opaque"
+  },
+  {
+   "name": "skirt",
+   "texture": "layer1.png",
+   "color": [
+    0.55,
+    0.35,
+    0.2
+   ],
+   "mode": "opaque"
+  }
+ ],
+ "rim": {
+  "texture": null,
+  "length": 84.0,
+  "label": "Leafy grass edge",
+  "color": [
+   0.3,
+   0.65,
+   0.3
+  ]
+ }
+}

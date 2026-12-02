@@ -88,11 +88,12 @@ def pow2_size(w, h, max_px):
     return max(16, min(max_px, p2(w))), max(16, min(max_px, p2(h)))
 
 
-def bc1_mips(rgba, tw, th):
+def bc1_mips(rgba, tw, th, alpha=False):
     """RGBA8 bytes (th x tw) -> (BC1 blocks of every mip level down to 1x1, one after the other; level count). Without
-    mips the game samples the full-size ground at every distance and the far side shimmers."""
+    mips the game samples the full-size ground at every distance and the far side shimmers. alpha: 1-bit alpha
+    (encode_bc1a) for a ground with clear parts, drawn by the cut-out material."""
     from PIL import Image
-    from .texture import encode_bc1
+    from .texture import encode_bc1, encode_bc1a
     base = Image.fromarray(np.frombuffer(rgba, np.uint8).reshape(th, tw, 4), "RGBA")
     out, level = [], 0
     while True:
@@ -101,7 +102,7 @@ def bc1_mips(rgba, tw, th):
         pw, ph = (-lw) % 4, (-lh) % 4                       # BC1 works on 4x4 blocks: pad the last levels
         if pw or ph:
             a = np.pad(a, ((0, ph), (0, pw), (0, 0)), mode="edge")
-        out.append(encode_bc1(a))
+        out.append(encode_bc1a(a) if alpha else encode_bc1(a))
         if lw == 1 and lh == 1:
             return b"".join(out), level + 1
         level += 1
@@ -118,11 +119,21 @@ def bc1_bytes(tw, th):
         level += 1
 
 
-def bake_texture(image, max_px=2048, size=None):
-    """QImage of the painted map -> (RGBA8 bytes, width, height), scaled to power-of-two sides (or to size)."""
+def fit_size(w, h, max_px):
+    """The picture's own size (sides rounded to multiples of 4, BC1's blocks), scaled down to at most max_px a side.
+    Power-of-two sides cost the Newer port its sharpness: Yoshi's Island 4464x1848 became 4096x1024, World Select
+    3744x2928 2048x1024 (2026-12-01)."""
+    f = min(1.0, max_px / float(max(w, h, 1)))
+    return max(4, int(round(w * f / 4.0)) * 4), max(4, int(round(h * f / 4.0)) * 4)
+
+
+def bake_texture(image, max_px=4096, size=None):
+    """QImage of the painted map -> (RGBA8 bytes, width, height), at its own size (fit_size) or at size."""
     from PyQt5 import QtCore, QtGui
-    tw, th = size or pow2_size(image.width(), image.height(), max_px)
-    img = image.scaled(tw, th, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation).convertToFormat(QtGui.QImage.Format_RGBA8888)
+    tw, th = size or fit_size(image.width(), image.height(), max_px)
+    img = image if (tw, th) == (image.width(), image.height()) else image.scaled(
+        tw, th, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+    img = img.convertToFormat(QtGui.QImage.Format_RGBA8888)
     ptr = img.constBits()
     ptr.setsize(img.byteCount())
     raw = bytes(ptr)
@@ -132,44 +143,79 @@ def bake_texture(image, max_px=2048, size=None):
     return raw, tw, th
 
 
+CLEAR_CELL = 2              # tiles a side of the cells a ground with clear parts is cut into (terrain_mesh)
 MAX_TERRAIN_CELLS = 128      # per side when the map is bigger than MAX_TERRAIN_VERTS allows at one cell per tile
 MAX_TERRAIN_VERTS = 65535    # 16-bit indices
+TERRAIN_VERT_BUDGET = 7000   # a hilly ground mesh with more vertices is made coarser
 
 
-def terrain_mesh(project, grid=16):
+def terrain_mesh(project, grid=16, alpha=None):
     """A grid over the whole map: (vertex floats, vertex count, uint16 indices). Flat maps use a grid x grid mesh; maps
     with hills one cell per tile (at most MAX_TERRAIN_CELLS per side), heights from Project.height_at, normals from the
-    slope.
+    slope. alpha (the ground texture's alpha, rows x columns): a ground with clear parts (a Newer map without its sea)
+    gets cells of CLEAR_CELL tiles, and those with nothing visible are left out: a world's empty space no longer hides
+    its neighbours in the game's shared 3D space.
 
     Each vertex: position xyz, normal xyz, uv, lightmap uv, colour rgba (14 floats)."""
     W, H = project.width * project.tile_size, project.height * project.tile_size
     hilly = project.heights is not None and any(project.heights)
     gx = project.width if hilly else grid
     gz = project.height if hilly else grid
-    if hilly and (gx + 1) * (gz + 1) > MAX_TERRAIN_VERTS:          # one cell per tile when it fits (cliffs stay sharp)
-        gx, gz = min(gx, MAX_TERRAIN_CELLS), min(gz, MAX_TERRAIN_CELLS)
+    walls = getattr(project, "cliff_shift", None) is not None
+    planar = bool(getattr(project, "_planar", False))  # a tilted flat map is one plane: a coarse grid is exact
+    if alpha is not None and not hilly:
+        gx, gz = max(1, -(-project.width // CLEAR_CELL)), max(1, -(-project.height // CLEAR_CELL))
+    elif planar:
+        gx, gz = min(project.width, 24), min(project.height, 24)
+    elif hilly and (gx + 1) * (gz + 1) > (MAX_TERRAIN_VERTS if walls else TERRAIN_VERT_BUDGET):   # walls need every tile
+        budget = MAX_TERRAIN_VERTS if walls else TERRAIN_VERT_BUDGET
+        f = math.sqrt(budget / float((gx + 1) * (gz + 1)))                 # else coarser (every vertex costs 56 bytes
+        gx, gz = max(16, int(gx * f)), max(16, int(gz * f))                # that the ground texture needs more)
     verts = []
     for j in range(gz + 1):
         for i in range(gx + 1):
             u, v = i / gx, j / gz
             tx, ty = u * project.width, v * project.height
             y = project.ground_height_at(tx, ty)                # the islands' tiers stand on this (kdx.islands)
-            if hilly:
-                e = 0.5                                          # tiles either side for the slope
-                dx = (project.ground_height_at(tx + e, ty) - project.ground_height_at(tx - e, ty)) / (2 * e * project.tile_size)
-                dz = (project.ground_height_at(tx, ty + e) - project.ground_height_at(tx, ty - e)) / (2 * e * project.tile_size)
-                n = math.sqrt(dx * dx + 1 + dz * dz)
-                nx, ny, nz = -dx / n, 1 / n, -dz / n
+            if planar:                                           # lit like the flat map it is (no darker slope)
+                nx, ny, nz = 0.0, 1.0, 0.0
+            elif hilly:                                          # normal from the world surface around the vertex
+                e, ts = 0.5, project.tile_size                   # (walls: the picture's rows stand up, cliff_warp)
+                P = lambda a, b: (a * ts, project.ground_height_at(a, b), (b + project.shift_at(a, b)) * ts)
+                px0, px1, pz0, pz1 = P(tx - e, ty), P(tx + e, ty), P(tx, ty - e), P(tx, ty + e)
+                ax, ay, az = pz1[0] - pz0[0], pz1[1] - pz0[1], pz1[2] - pz0[2]
+                bx, by, bz = px1[0] - px0[0], px1[1] - px0[1], px1[2] - px0[2]
+                nx, ny, nz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+                n = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+                nx, ny, nz = nx / n, ny / n, nz / n
+                if ny > 0.5:                                     # gentle slopes lit flat: no light/dark tile patches
+                    nx, ny, nz = 0.0, 1.0, 0.0
             else:
                 nx, ny, nz = 0.0, 1.0, 0.0
-            verts += [u * W, y, v * H, nx, ny, nz, u, v, u, v, 1.0, 1.0, 1.0, 1.0]
+            z = (ty + project.shift_at(tx, ty)) * project.tile_size if walls else v * H
+            verts += [u * W, y, z, nx, ny, nz, u, v, u, v, 1.0, 1.0, 1.0, 1.0]
+    seen = None
+    if alpha is not None:                       # a cell is kept when a texel in it (or next to it) shows
+        th, tw = alpha.shape
+        ys = np.clip(np.rint(np.arange(gz + 1) / gz * th).astype(int), 0, th)
+        xs = np.clip(np.rint(np.arange(gx + 1) / gx * tw).astype(int), 0, tw)
+        vis = alpha > 0
+        seen = [[vis[max(0, ys[j] - 1):min(th, ys[j + 1] + 1), max(0, xs[i] - 1):min(tw, xs[i + 1] + 1)].any()
+                 for i in range(gx)] for j in range(gz)]
     idx = []
     for j in range(gz):
         for i in range(gx):
+            if seen is not None and not seen[j][i]:
+                continue
             a = j * (gx + 1) + i
             b, c, d = a + 1, a + gx + 1, a + gx + 2
             idx += [a, c, b, b, c, d]
-    return verts, (gx + 1) * (gz + 1), idx
+    if seen is None:
+        return verts, (gx + 1) * (gz + 1), idx
+    used = sorted(set(idx)) or [0]             # only the kept cells' corners
+    new = {v: k for k, v in enumerate(used)}
+    verts = [x for v in used for x in verts[v * 14:(v + 1) * 14]]
+    return verts, len(used), [new[v] for v in idx] or [0, 0, 0]
 
 
 def image_rgba(path, max_px=1024, color=(0.8, 0.8, 0.8)):
@@ -236,7 +282,8 @@ def drawn_alike(parts, separate=()):
         obj = p.material.split("/")[0] if "/" in p.material else None
         obj = obj if obj in separate else None
         key = (p.texture, tuple(p.color) if not p.texture else None, getattr(p, "mode", "opaque"),
-               tuple(getattr(p, "wrap", ("repeat", "repeat"))), obj)
+               tuple(getattr(p, "wrap", ("repeat", "repeat"))), obj,
+               getattr(p, "bake", None) if getattr(p, "bake_uvs", None) is not None else None)
         if key not in groups:
             groups[key] = []
             out.append(groups[key])
@@ -253,6 +300,8 @@ def drawn_alike(parts, separate=()):
                      np.concatenate([p.normals for p in item]), np.concatenate([p.uvs for p in item]), first.texture,
                      first.color, getattr(first, "mode", "opaque"), first.double_sided)
             q.wrap = getattr(first, "wrap", ("repeat", "repeat"))
+            if getattr(first, "bake_uvs", None) is not None and first.bake:      # same bake texture (key above)
+                q.bake, q.bake_uvs = first.bake, np.concatenate([p.bake_uvs for p in item])
             merged.append(q)
     for p in merged:
         obj = p.material.split("/")[0] if "/" in p.material else None
@@ -282,9 +331,21 @@ def model_parts(model, tmp, max_texture=2048, prefix="kdx", routes=None, separat
         if tex is None:
             tex = done[key] = "%s_m%02d" % (prefix, len(done))
             rgba, tw, th = image_rgba(part.texture, max_texture, part.color)
-            if alpha:
-                # Cut-out and blended parts keep their alpha in RGBA8 (this BC1 encoder has no alpha). Wii-sized
-                # textures (up to 256 px) stay small, so only these parts pay for it.
+            if alpha:                                    # clear pixels take the edge colour: no black fringe
+                from .texture import bleed
+                rgba = bleed(np.frombuffer(rgba, np.uint8).reshape(th, tw, 4)).tobytes()
+            if alpha and getattr(part, "mode", "") == "mask" and getattr(part, "picture", False) and                     not cut_clean(rgba):
+                rgba = dither_alpha(rgba, tw, th)        # see dither_alpha: drawn by the cut-out material
+            if alpha and getattr(part, "mode", "") == "mask" and tw % 4 == 0 and th % 4 == 0:
+                # cut-outs (moving pictures): BC3, 4x smaller than RGBA8 (the ported worlds' textures outgrew the GPU
+                # memory the game keeps for the twelve worlds, F0343). Its smooth alpha keeps the cut edge clean; BC1's
+                # 1-bit alpha decodes clear pixels as black, which the filter smeared into a black outline.
+                from .texture import encode_bc3
+                (tmp / (tex + ".bc3")).write_bytes(encode_bc3(np.frombuffer(rgba, np.uint8).reshape(th, tw, 4)))
+                textures.append({"name": tex, "width": tw, "height": th, "bc3": str(tmp / (tex + ".bc3"))})
+            elif alpha:
+                # Blended parts keep their alpha in RGBA8. Wii-sized textures (up to 256 px) stay small, so only these
+                # parts pay for it.
                 (tmp / (tex + ".rgba")).write_bytes(rgba)
                 textures.append({"name": tex, "width": tw, "height": th, "rgba": str(tmp / (tex + ".rgba"))})
             else:
@@ -293,11 +354,26 @@ def model_parts(model, tmp, max_texture=2048, prefix="kdx", routes=None, separat
                 (tmp / (tex + ".bc1")).write_bytes(encode_bc1(np.frombuffer(rgba, np.uint8).reshape(th, tw, 4)))
                 textures.append({"name": tex, "width": tw, "height": th, "bc1": str(tmp / (tex + ".bc1"))})
         tex_file = "%s_v%02d" % (prefix, i)
+        # a cut-out drawn half see-through (Newer's sunken airship, shadows, warp rings) is blended, not cut at 0.5
+        # (pictures only: a 3D model's alpha-test material is a real cut-out, e.g. the Wii ports' leaves)
+        blend = False   # no blended copies: World 1's translucent programs all need a normal map (none for ours)
         n = len(part.positions)
         m = ROUTE_PART.match(part.material.split("/")[-1])
         route = m is not None and getattr(part, "uvs2", None) is not None and len(part.uvs2) == n
         v = np.empty((n, 24 if route else 14), np.float32)
         v[:, 0:3], v[:, 3:6], v[:, 6:8], v[:, 8:10], v[:, 10:14] = part.positions, part.normals, part.uvs, part.uvs, 1.0
+        lighting = LIGHTING
+        bake_uvs = getattr(part, "bake_uvs", None)
+        if bake_uvs is not None and len(bake_uvs) == n and getattr(part, "bake", None) and Path(part.bake).exists():
+            # baked shadows (kdx.terrainkit): the part's own occlusion texture in the bake slot, read through _u1
+            v[:, 8:10] = bake_uvs
+            bname = done.get(("bake", part.bake))
+            if bname is None:
+                bname = done[("bake", part.bake)] = "%s_b%02d" % (prefix, sum(1 for k in done if k[0] == "bake"))
+                brgba, bw, bh = image_rgba(part.bake, 512)
+                (tmp / (bname + ".bc1")).write_bytes(encode_bc1(np.frombuffer(brgba, np.uint8).reshape(bh, bw, 4)))
+                textures.append({"name": bname, "width": bw, "height": bh, "bc1": str(tmp / (bname + ".bc1"))})
+            lighting = dict(LIGHTING, bake0=bname)
         if route:
             v[:, 14:18], v[:, 18:22] = tangent_frame(part.positions, part.normals, part.uvs)
             v[:, 22:24] = part.uvs2
@@ -332,13 +408,17 @@ def model_parts(model, tmp, max_texture=2048, prefix="kdx", routes=None, separat
                       "vertices": str(tmp / (tex_file + ".vtx")),
                       "vertex_count": n, "indices": str(tmp / (tex_file + ".idx")), "index_format": "u32" if wide else "u16",
                       "mode": getattr(part, "mode", "opaque"), "wrap": list(getattr(part, "wrap", ("repeat", "repeat"))),
-                      "textures": dict(LIGHTING, albedo=tex)})
+                      "textures": dict(lighting, albedo=tex), **({"blend": True} if blend else {})})
         if route:
             parts[-1].update(material_name=mname, route=True, mask_offset=float(off), mode="translucent")
             # The Wii's paths have no normal map. The route shader reads its normal map (RouteW1_nml, BC5 SNORM) as
             # signed x/y as stored, so "flat" is 0, not 128: grey 128 read as +0.5 tilted every road normal about 45
             # degrees along its tangent, and road pieces facing one way came out dark (test mod 9).
-            parts[-1]["textures"].update(edge_mask=edges[tex], normal="kdx_flatnml")
+            parts[-1]["textures"].update(edge_mask=edges[tex], normal="kdx_flatnml", route_mask="kdx_revealmask")
+            if not any(t["name"] == "kdx_revealmask" for t in textures):
+                (tmp / "kdx_revealmask.rgba").write_bytes(reveal_mask_rgba())
+                textures.append({"name": "kdx_revealmask", "width": REVEAL_MASK_SIZE[0], "height": REVEAL_MASK_SIZE[1],
+                                 "rgba": str(tmp / "kdx_revealmask.rgba")})
             if not any(t["name"] == "kdx_flatnml" for t in textures):
                 (tmp / "kdx_flatnml.rgba").write_bytes(FLAT_NORMAL * 256)
                 textures.append({"name": "kdx_flatnml", "width": 16, "height": 16, "rgba": str(tmp / "kdx_flatnml.rgba")})
@@ -501,6 +581,88 @@ def unpacked_size(szs_path):
     return Path(szs_path).stat().st_size
 
 
+def relocated_twice(data):
+    """Offsets of the pointers a BFRES (and each embedded BNTX) relocation table lists more than once. The game's
+    nn::util::BinaryFileHeader relocation adds the file's address to every listed pointer, so one listed twice points
+    nowhere: World 2a's memory pool and textures (BfresLibrary's half-written shape animation, 2026-11-30)."""
+    import struct as _st
+    from collections import Counter
+
+    def ptrs(base):
+        off = _st.unpack_from("<I", data, base + 0x18)[0] + base
+        if data[off:off + 4] != b"_RLT":
+            return []
+        n = _st.unpack_from("<I", data, off + 8)[0]
+        total = sum(_st.unpack_from("<QIIII", data, off + 0x10 + i * 24)[4] for i in range(n))
+        first, out = off + 0x10 + n * 24, []
+        for e in range(total):
+            pos, sc, oc, pc = _st.unpack_from("<IHBB", data, first + e * 8)
+            for s_ in range(sc):
+                p = base + pos + 8 * (oc + pc) * s_
+                out.extend(p + 8 * k for k in range(oc))
+        return out
+    found = []
+    bases = [0]
+    i = data.find(b"BNTX")
+    while i != -1:
+        bases.append(i)
+        i = data.find(b"BNTX", i + 4)
+    for base in bases:
+        try:
+            c = Counter(ptrs(base))
+        except _st.error:
+            continue
+        found += [k for k, v in c.items() if v > 1]
+    return sorted(found)
+
+
+def dither_alpha(rgba, w, h):
+    """RGBA8 bytes with the alpha dithered to clear / opaque (4x4 ordered dither): a half see-through picture that must
+    stay a quad of its own (above a moving one) keeps its see-through look as a fine pattern the cut-out material
+    draws, since a blended copy has no shader program in the worlds (W1: only with a normal map; W7, W8a: none)."""
+    bayer = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], np.float32) + 0.5) * 16.0
+    px = np.frombuffer(rgba, np.uint8).reshape(h, w, 4).copy()
+    t = np.tile(bayer, (h // 4 + 1, w // 4 + 1))[:h, :w]
+    px[..., 3] = np.where(px[..., 3] > t, 255, 0).astype(np.uint8)
+    return px.tobytes()
+
+
+def cut_clean(rgba, share=0.85):
+    """True when an RGBA8 image's visible pixels are mostly over half opaque, so the cut-out material's alpha test at
+    0.5 keeps its look (a pipe with a soft shadow edge); False for art that is see-through all over (fog, glows), which
+    is dithered instead (dither_alpha) or the test would turn it into a solid blob."""
+    a = np.frombuffer(rgba, np.uint8)[3::4]
+    vis = int((a > 16).sum())
+    return vis == 0 or int((a >= 128).sum()) >= share * vis
+
+
+# The route shader's alpha is albedo.a * clamp(edge mask + route mask) (nw4f_cs_route_shader, fragment program 6 of
+# W1: cTexMapEdgeMask + cTexMapRouteMask). The game's MaskOpaque ramps from 69 (row 0, where a hidden path samples) to
+# 255 (row 11 on), so hidden path art still drew at 27% (W1's locked cliff path). Our route parts get this mask: the
+# same ramp from 0, so hidden is hidden and shown is shown.
+REVEAL_MASK_SIZE = (8, 64)
+POINT_LIFT = 30.0     # world units a tilted map's points move towards the camera (see export_world)
+
+
+def reveal_mask_rgba():
+    w, h = REVEAL_MASK_SIZE
+    rows = np.clip(np.arange(h) / 11.0, 0.0, 1.0)
+    px = np.repeat(np.rint(rows * 255).astype(np.uint8)[:, None], w * 4, axis=1)
+    return px.tobytes()
+
+
+def texture_bytes(archive_path, only=None):
+    """Bytes of texture data in a world archive's BNTX (what the game puts in GPU memory for it); of texture `only`."""
+    from . import texture
+    w = World(archive_path)
+    b = bytes(w.bfres_bytes)
+    total = 0
+    for _n, off, size in w.model.external_files:
+        if b[off:off + 4] == b"BNTX":
+            total += sum(len(t.data) for n, t in texture.read_bntx(b[off:off + size]).items() if only in (None, n))
+    return total
+
+
 def size_verdict(unpacked):
     """('ok' | 'tight' | 'over', a sentence) for a world archive's unpacked size."""
     mb = unpacked / 1e6
@@ -535,48 +697,119 @@ CLIMB_RISE = 0.58     # height per unit of map depth: a climb straight up looks 
                       # (the map camera looks down at about 30 degrees: depth shows at sin, height at cos)
 
 
+def ladder_art_x(project, x, y0, y1):
+    """The centre (tiles) of a ladder drawn into the map picture near x between rows y0 and y1, or None: the two
+    yellow rails within 1.5 tiles of x. Newer puts a ladder's nodes on its left rail (YoshiIsland: 0.57 tiles left of
+    the middle), so a climb on the node runs beside the ladder in game."""
+    if not project.picture:
+        return None
+    try:
+        from PIL import Image
+        img = Image.open(project.picture["path"]).convert("RGB")
+    except Exception:
+        return None
+    sx, sy = img.width / float(project.width), img.height / float(project.height)
+    lo, hi = min(y0, y1), max(y0, y1)
+    box = (int((x - 1.5) * sx), int((lo + (hi - lo) * 0.2) * sy), int((x + 1.5) * sx), int((lo + (hi - lo) * 0.8) * sy))
+    if box[2] - box[0] < 4 or box[3] - box[1] < 4:
+        return None
+    a = np.asarray(img.crop(box)).astype(np.int32)
+    rail = (a[..., 0] > 190) & (a[..., 1] > 165) & (a[..., 2] < 120) & (a[..., 0] - a[..., 2] > 90)
+    cols = np.nonzero(rail.mean(axis=0) > 0.4)[0]
+    groups = []
+    for k in cols:
+        if groups and k - groups[-1][-1] <= 2:
+            groups[-1].append(k)
+        else:
+            groups.append([k])
+    if len(groups) < 2:
+        return None                                    # one rail: a side ladder (LadderLeft/Right), drawn edge-on
+    cents = sorted((box[0] + float(np.mean(g))) / sx for g in groups)
+    pair = min(zip(cents, cents[1:]), key=lambda p: abs((p[0] + p[1]) / 2 - x))
+    if not 0.5 <= pair[1] - pair[0] <= 2.5:
+        return None
+    return (pair[0] + pair[1]) / 2
+
+
 def climbable_ladders(project):
-    """(project copy, notes): ladders and vines of a flat map made climbable. Deluxe climbs only a route whose ends are
-    less than 3 units apart in x and z (the up/down direction slots, nsmbud-reverse F0322/F0323): a ladder drawn on a
-    flat map runs north-south and Mario just walks it. The upper end (the one further up the picture) is put straight
-    above the lower one, raised CLIMB_RISE per unit of depth, when it is a point Mario passes through (a bend, or a stop
-    with two routes and no flags, F0325); the routes on from it are unchanged."""
+    """(project copy, notes): ladders and vines of a flat map made climbable like the game's own.
+    - Deluxe climbs only a route whose ends are less than 3 units apart in x and z (the up/down direction slots,
+      nsmbud-reverse F0322/F0323): a ladder drawn on a flat map runs north-south and Mario just walks it. The upper end
+      (further up the picture) is put straight above the lower one, raised CLIMB_RISE per unit of depth.
+    - Every vanilla climb runs between two plain F points (F0325); a climb between two bends of a path made Mario lie
+      down for a moment where it met the road on (first in-game test, 2026-11-29). Bend ends become F stops (unlock
+      paths walk through F points, rules.path_segments, so no path changes).
+    - The climb is moved onto the ladder drawn in the picture (ladder_art_x).
+    An upper end that is not a point Mario passes through (a level, a flagged stop) stays: the ladder stays a walk."""
     import copy as _copy
     ladders = [r for r in project.routes if r.get("type") in CLIMB_TYPES]
     if not ladders:
         return project, []
     q = _copy.deepcopy(project)
     q._model = None
-    notes, done = [], []
-    for r in ladders:
-        ends = rules.route_ends(r["id"])
-        if not ends or not all(e in q.nodes for e in ends):
+    notes, done, moved = [], [], []
+    for r0 in ladders:
+        rid = r0["id"]
+        r = next((x for x in q.routes if x["id"] == rid), None)
+        ends = rules.route_ends(rid)
+        if r is None or not ends or not all(e in q.nodes for e in ends):
             continue
-        a, b = ends
+        for e in ends:                                  # bends -> pass-through F stops
+            if q.nodes[e]["kind"] == "bend" and "pos" not in q.nodes[e]:
+                new = next(c for c in ("Fu%02d" % k for k in range(100)) if c not in q.nodes)   # no vanilla name
+                q.rename_node(e, new)
+                q.nodes[new]["kind"] = "stop"
+        a, b = rules.route_ends(r["id"])
         top, bottom = (a, b) if q.nodes[a]["y"] <= q.nodes[b]["y"] else (b, a)
         nt, nb = q.nodes[top], q.nodes[bottom]
         degree = sum(1 for x in q.routes if top in (rules.route_ends(x["id"]) or ()))
         flags = nt.get("row", [""] * 3)[2] if len(nt.get("row", [])) > 2 else ""
         passing = nt["kind"] == "bend" or (top[0] == "F" and degree == 2 and not flags)
-        bx, by, bz = q.world_position(bottom)
-        _tx, ty, tz = q.world_position(top)
         if not passing or "pos" in nt:
-            notes.append("Ladder %s: its top %s is not a point Mario passes through, so it stays a walk." % (r["id"], top))
+            notes.append("Ladder %s: its top %s is not a point Mario passes through, so it stays a walk." % (rid, top))
             continue
-        nt["pos"] = [bx, max(ty, by) + CLIMB_RISE * abs(bz - tz), bz]
-        done.append(r["id"])
+        rids = [x["id"] for x in q.routes]
+        clashes = lambda: set(rules.heading_clashes(rids, {p: q.world_position(p) for p in q.nodes}))
+        before = clashes()
+        old_x = (nt["x"], nb["x"])
+        cx = None
+        if r["type"] in CLIMB_TYPES[:1] + CLIMB_TYPES[3:4] + CLIMB_TYPES[6:]:   # front-facing ladders only
+            cx = ladder_art_x(q, (nt["x"] + nb["x"]) / 2, nt["y"], nb["y"])
+        ok = False
+        for x in ([cx] if cx is not None and abs(cx - nb["x"]) > 0.05 else []) + [None]:
+            nt["x"], nb["x"] = (x, x) if x is not None else old_x
+            bx, by, bz = q.world_position(bottom)
+            _tx, ty, tz = q.world_position(top)
+            nt["pos"] = [bx, max(ty, by) + CLIMB_RISE * abs(bz - tz), bz]
+            if not (clashes() - before):
+                ok = True
+                if x is not None:
+                    moved.append(r["id"])
+                break
+            nt.pop("pos", None)
+        if not ok:                                      # lifting it would make two roads leave a point alike
+            nt["x"], nb["x"] = old_x
+            notes.append("Ladder %s stays a walk: climbing it would make two roads leave a point the same way." % r["id"])
+            continue
+        done.append(r)
     if done:
-        notes.append("Ladders made climbable (top end straight above the bottom): %s." % ", ".join(done))
+        notes.append("Ladders made climbable (F stops at both ends, top straight above the bottom): %s." % ", ".join(
+            x["id"] for x in done))
+    if moved:
+        notes.append("Climbs moved onto the ladder drawn in the picture: %s." % ", ".join(moved))
     return q, notes
 
 
 def export_world(project, image, template_archive, mod_root, model_dir=None, compressor=None, max_texture=4096, keep_temp=False,
-                 drop_decorations=False, texture_size=None):
+                 drop_decorations=False, texture_size=None, prune_textures=False, size_limit=None,
+                 texture_limit=None, link_bones=None, clear_models=()):
     """Write the world archive (and its MarioOffset table) into <mod_root>/atmosphere/contents/<title>/romfs/Model.
 
     project: kdx.project2d.Project. image: QImage of the painted map (no point markers). template_archive: the vanilla
-    CS_W<n>[a|b] archive of the world being replaced. model_dir: romfs/Model (for MarioOffsetData). Returns
-    (written paths, rules report of the exported world)."""
+    CS_W<n>[a|b] archive of the world being replaced. model_dir: romfs/Model (for MarioOffsetData). link_bones:
+    {connectW<k> / GrandCentral: (x, y, z)} written there instead of the template's place (a full port moves every world
+    to a region of its own, kdx.newerport.world_places). clear_models: template models whose own textures become clear
+    (drawn as nothing). Returns (written paths, rules report of the exported world)."""
     ok, msg = engine_status()
     if not ok:
         raise ExportError(msg)
@@ -586,19 +819,33 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
                           "(it picks the level files), so export a world-%d map over CS_W%d." % (
                               project.world, template.id, template.number, template.number))
     slot = template.id
+    limit = size_limit or WORLD_SIZE_SAFE   # a full port gives each world its share (the twelve archives share one cache)
     orig_project, orig_image = project, image
     if abs(getattr(project, "depth_stretch", 1.0) - 1.0) > 1e-6:     # a straight-down picture under a slanted camera
         from PyQt5 import QtCore
         project = project.stretched()
         from . import koopatlas as _kp
         _kp.fix_directions(project)                 # depth x2 can turn an east/south pair into two souths
+        if getattr(project, "cliff_shift", None) is not None:
+            _kp.fix_directions(project, world=True)
         image = image.scaled(image.width(), int(round(image.height() * project.height / float(orig_project.height))),
                              QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+    if getattr(project, "tilt", 0.0):                # the map leans back to face the game's camera
+        project = project.tilted()
+        from . import koopatlas as _kp
+        _kp.fix_directions(project, world=True)     # north-south distances shrink: some diagonals turn east/west
     link_shift, link_notes = None, []
+    if getattr(project, "cliff_shift", None) is not None and project.objects:   # scenery moves with the walls
+        import copy as _copy
+        project = _copy.copy(project)
+        project.objects = [dict(o, position=[o["position"][0], o["position"][1], o["position"][2] + project.shift_at(
+            o["position"][0] / project.tile_size, o["position"][2] / project.tile_size) * project.tile_size])
+            for o in project.objects]
     project, ladder_notes = climbable_ladders(project)
     link_notes += ladder_notes
     if getattr(project, "link_next", False):
-        project, link_shift, link_notes = world_link(template, project)
+        project, link_shift, more = world_link(template, project)
+        link_notes = link_notes + list(more)
     rep = project.check(slot)
     if rep.errors:
         raise ExportError("The map breaks the game's rules:\n- " + "\n- ".join(rep.errors[:10]))
@@ -606,12 +853,15 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
     try:
         (tmp / "template.bfres").write_bytes(bytes(template.bfres_bytes))
         rgba, tw, th = bake_texture(image, max_texture, texture_size)
-        # the painted map is opaque: BC1 like the game's ground (RGBA8 made a small 2D map 14.5 MB unpacked), with mips
-        blocks, nmips = bc1_mips(rgba, tw, th)
+        # BC1 like the game's ground (RGBA8 made a small 2D map 14.5 MB unpacked), with mips. A map with clear parts
+        # (a Newer map without its sea) keeps them clear: 1-bit alpha, empty cells left out of the mesh.
+        ground_alpha = np.frombuffer(rgba, np.uint8)[3::4].reshape(th, tw)
+        clear = bool((ground_alpha < 128).any())
+        blocks, nmips = bc1_mips(rgba, tw, th, alpha=clear)
         (tmp / "terrain.bc1").write_bytes(blocks)
         (tmp / "black.rgba").write_bytes(b"\x00\x00\x00\xff" * (16 * 16))
         (tmp / "bake0.rgba").write_bytes(BAKE0)
-        verts, nverts, idx = terrain_mesh(project)
+        verts, nverts, idx = terrain_mesh(project, alpha=ground_alpha if clear else None)
         (tmp / "terrain.vtx").write_bytes(struct.pack("<%df" % len(verts), *verts))
         (tmp / "terrain.idx").write_bytes(struct.pack("<%dH" % len(idx), *idx))
         terrain_model = next(m.name for m in template.model.models if m.name.endswith("_World"))
@@ -622,6 +872,14 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
             raise ExportError("The template's map-point model has a rotated or scaled root bone; this exporter does not handle that.")
         rx, ry, rz = root.world_position
         order, path_list, nodes, hidden = project.bone_layout(slot)
+        # A tilted map: the game's level and stop discs are their own actors, placed at the point's position only
+        # (CourseSelectLib::getModelNodePos), lying flat, so half of each sank into the leaning ground. Every point
+        # moves POINT_LIFT towards the camera along its line of sight: the same place on screen, and the disc's far
+        # edge clears the ground (radius 30.6: it needs 0.85 r on a 58-degree map).
+        lift_pt = None
+        if getattr(project, "tilt_deg", 0.0):
+            _pp = math.radians(pictures.VIEW_PITCH)
+            lift_pt = (POINT_LIFT * math.sin(_pp), POINT_LIFT * math.cos(_pp))
         points = []
         for pid in order:
             if pid not in nodes:                                  # a path bone: only its name and place in the order count
@@ -633,10 +891,13 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
                 n["x"] * project.tile_size, 0.0, n["y"] * project.tile_size)
             if pid in hidden:
                 y = min(project.heights or [0.0]) - HIDDEN_DEPTH
+            elif lift_pt:
+                y, z = y + lift_pt[0], z + lift_pt[1]
             points.append({"name": pid, "position": [x - rx, y - ry, z - rz], "marker": kind})
         for b in template.marker.bones[1:]:
             if b.name.startswith(rules.LINK_BONE_PREFIXES) and b.name not in nodes:
-                x, y, z = [c + s for c, s in zip(b.world_position, link_shift or (0, 0, 0))]
+                x, y, z = (link_bones[b.name] if link_bones and b.name in link_bones else
+                           [c + s for c, s in zip(b.world_position, link_shift or (0, 0, 0))])
                 points.append({"name": b.name, "position": [x - rx, y - ry, z - rz], "marker": None})
         spec = {
             "template": str(tmp / "template.bfres"), "output": str(tmp / "output.bfres"),
@@ -645,7 +906,7 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
             # the template's other models and their animations stay, hidden: the game's actors build from them (W8a's
             # dark cloud, W6a's traps, the decoration models); a world without them crashed at the map's start when
             # every world was replaced (Newer port, 2026-11-23)
-            "keep_extras": True,
+            "keep_extras": True, "prune_textures": bool(prune_textures),
             "drop_models": [m.name for m in template.model.models if OPTIONAL_DECORATIONS.match(m.name)]
             if drop_decorations else [],
             "textures": [{"name": "kdx_terrain", "width": tw, "height": th, "bc1": str(tmp / "terrain.bc1"), "mips": nmips},
@@ -653,9 +914,19 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
                          {"name": "kdx_bake0", "width": 16, "height": 16, "rgba": str(tmp / "bake0.rgba")},
                          {"name": "kdx_bake1", "width": 16, "height": 16, "neutral_light": NEUTRAL_LIGHT}],
             "terrain": {"vertices": str(tmp / "terrain.vtx"), "vertex_count": nverts, "indices": str(tmp / "terrain.idx"),
+                        # the ground's own (opaque) material, even with clear parts: its program drops clear texels
+                        # (cut-out pictures on it showed through in World 9b). Forced "mask" render state had no
+                        # shader program in most worlds, and the game skipped the ground (draw guard, 2026-12-01).
                         "material_name": "mtKdxTerrain", "textures": dict(LIGHTING, albedo="kdx_terrain")},
+            # the hidden models' textures lose their two largest mips (their GPU memory goes to the ground); the dark
+            # cloud of World 8 keeps its own, in case its demo shows it
+            "shrink_textures": True,
+            "shrink_keep": [m.name for m in template.model.models if "DarkCloud" in m.name],
+            "clear_models": [m for m in clear_models if any(x.name == m for x in template.model.models)],
             "points": points,
             "marker_shapes": marker_shapes(template),
+            # a tilted map: the level / stop markers lie along the leaning ground (not flat and half under it)
+            **({"marker_tilt": float(project.tilt_deg)} if getattr(project, "tilt_deg", 0.0) else {}),
         }
         map_png = tmp / "painted.png"
         image.save(str(map_png))
@@ -703,13 +974,23 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
             except ExportError as e:                 # W2a, W5b, W8a: the ground model is not on a root bone at the origin
                 if "root bone" not in str(e):
                     raise
+                # the template's own Synchro model would stay, and the game shows it: World 2a's vanilla palm trees
+                # stood in the ported map (2026-12-01). A missing decoration model is skipped (F0335), so drop it.
+                spec["drop_models"] = sorted(set(spec["drop_models"]) | {synchro_name(template)})
+                (tmp / "spec.json").write_text(json.dumps(spec, indent=1), encoding="utf-8")
+                run_engine("build", tmp / "spec.json")
                 link_notes.append("%s's ground model does not sit on a root bone at the origin, so the %d moving "
-                                  "images stay still where they start (the synchro command needs that)." % (
-                                      template.id, len(sitems)))
+                                  "images stay still where they start (the synchro command needs that); the "
+                                  "template's own %s was left out." % (template.id, len(sitems), synchro_name(template)))
         new_bfres = (tmp / "output.bfres").read_bytes()
+        twice = relocated_twice(new_bfres)
+        if twice:
+            raise ExportError("The model writer listed %d pointers twice in the file's relocation table (first at 0x%x); "
+                              "the game would relocate them twice and crash while loading the map (World 2a, "
+                              "2026-11-30). Nothing was written." % (len(twice), twice[0]))
         bfres.BfresFile.parse(new_bfres)                          # our own reader must read what the engine wrote
 
-        point_rows, route_rows = project.point_rows(nodes), project.route_rows()
+        point_rows, route_rows = project.point_rows(nodes), project.route_rows(nodes)
         entries = []
         for name, data in template.entries:
             if name == template.point_member:
@@ -730,7 +1011,10 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
 
         mario_src = Path(model_dir) / ("MarioOffsetDataW%d.bin" % project.world) if model_dir else None
         if mario_src and mario_src.exists():
-            table = offsets.MarioOffsetTable.load(mario_src)
+            # W5a/W5b and W8a/W8b share one table (a block each): build on the mod's copy when the other map of the
+            # world was exported already, so its block is kept instead of going back to the game's
+            have = out_dir / mario_src.name
+            table = offsets.MarioOffsetTable.load(have if have.exists() else mario_src)
             ids = [r[1] for r in point_rows]
             table.sync(template.block, ids)
             for pid in ids:
@@ -754,6 +1038,12 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
                 shutil.copyfile(srcp, dst)
                 written.append(dst)
         exported = World(out)                                     # read it back the way the editor reads worlds
+        if template.id == "W4":
+            walk = rules.cooligan_walk(exported.point_rows, [r[0] for r in exported.route_rows],
+                                       {r[1]: exported.position(r[1]) for r in exported.point_rows})
+            if isinstance(walk, str):
+                out.unlink()
+                raise ExportError("World 4's Cooligan: " + walk)
         if mario_src and mario_src.exists():
             exported.load_offsets(out_dir)
         # levels: the mod's own Course folder first, then the game's (next to its Model folder)
@@ -767,24 +1057,45 @@ def export_world(project, image, template_archive, mod_root, model_dir=None, com
         if final.errors:
             raise ExportError("Exported world check failed:\n- " + "\n- ".join(final.errors[:10]))
         final.unpacked_size = unpacked_size(out)
-        if final.unpacked_size > WORLD_SIZE_SAFE and texture_size is None:
+        final.texture_bytes = texture_bytes(out)
+        tex_over = bool(texture_limit) and final.texture_bytes > texture_limit
+        if (final.unpacked_size > limit or tex_over) and not prune_textures:
+            # too big: first leave out the template textures nothing uses any more (3-8 MB a world)
+            written, final = export_world(orig_project, orig_image, template_archive, mod_root, model_dir, compressor,
+                                          max_texture, keep_temp, drop_decorations, texture_size, prune_textures=True, size_limit=size_limit, texture_limit=texture_limit,
+                                          link_bones=link_bones, clear_models=clear_models)
+            final.summary.append("Left out the template textures no material uses, to stay under %.1f MB." % (
+                limit / 1e6))
+            return written, final
+        if (final.unpacked_size > limit or tex_over) and texture_size is None:
             # too big: the largest ground texture that fits (halving its longer side), before dropping decorations
-            room = WORLD_SIZE_SAFE * 0.98 - (final.unpacked_size - bc1_bytes(tw, th))
+            room = limit * 0.995 - (final.unpacked_size - bc1_bytes(tw, th))
+            if texture_limit:
+                room = min(room, texture_limit * 0.995 - (final.texture_bytes - bc1_bytes(tw, th)))
+            # the same picture, scaled down evenly until it fits (no power-of-two halving: one side halved at a time
+            # squashed the map)
+            f = math.sqrt(max(room, 0) / float(bc1_bytes(tw, th)))
             sw, sh = tw, th
-            while bc1_bytes(sw, sh) > room and max(sw, sh) > 1024:
-                sw, sh = (sw // 2, sh) if sw / image.width() >= sh / image.height() else (sw, sh // 2)
+            while bc1_bytes(sw, sh) > room and max(sw, sh) > 512:
+                f *= 0.98
+                sw, sh = max(4, int(tw * f) // 4 * 4), max(4, int(th * f) // 4 * 4)
             if (sw, sh) != (tw, th) and bc1_bytes(sw, sh) <= room:
                 written, final = export_world(orig_project, orig_image, template_archive, mod_root, model_dir, compressor,
-                                              max_texture, keep_temp, drop_decorations, texture_size=(sw, sh))
-                final.summary.append("Ground texture %dx%d (not %dx%d) to stay under %.1f MB." % (
-                    sw, sh, tw, th, WORLD_SIZE_SAFE / 1e6))
+                                              max_texture, keep_temp, drop_decorations, texture_size=(sw, sh),
+                                              prune_textures=prune_textures, size_limit=size_limit, texture_limit=texture_limit,
+                                          link_bones=link_bones, clear_models=clear_models)
+                final.summary.append("Ground texture %dx%d (not %dx%d) to stay under %.1f MB%s." % (
+                    sw, sh, tw, th, limit / 1e6,
+                    " and %.1f MB of textures" % (texture_limit / 1e6) if texture_limit else ""))
                 return written, final
         optional = [m.name for m in template.model.models if OPTIONAL_DECORATIONS.match(m.name)]
-        if final.unpacked_size > WORLD_SIZE_SAFE and optional and not drop_decorations:
+        if (final.unpacked_size > limit or tex_over) and optional and not drop_decorations:
             written, final = export_world(orig_project, orig_image, template_archive, mod_root, model_dir, compressor,
-                                          max_texture, keep_temp, drop_decorations=True, texture_size=texture_size)
+                                          max_texture, keep_temp, drop_decorations=True, texture_size=texture_size,
+                                          prune_textures=prune_textures, size_limit=size_limit, texture_limit=texture_limit,
+                                          link_bones=link_bones, clear_models=clear_models)
             final.summary.append("Left out the template's decoration models %s to stay under %.1f MB." % (
-                ", ".join(optional), WORLD_SIZE_SAFE / 1e6))
+                ", ".join(optional), limit / 1e6))
             return written, final
         verdict, sentence = size_verdict(final.unpacked_size)
         (final.summary if verdict == "ok" else final.warnings).insert(0, sentence)

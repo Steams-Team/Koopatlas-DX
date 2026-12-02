@@ -256,7 +256,11 @@ def build_sarc(entries, info=None):
 
     fat_size = 12 + count * 16
     header_end = 0x14 + fat_size + 8 + len(names)
-    data_offset = (header_end + align - 1) // align * align
+    # the data block keeps the original's own alignment too: Effect/Static.Nin_NX_NVN.szs puts its one file at 0x4000
+    # (a 16 KB-aligned particle resource, nn::vfx); rebuilt at 0x2000 it crashed the game in nn::vfx::Resource at boot
+    old = int(info.get("data_offset", 0) or 0)
+    dalign = max(align, (old & -old) if old else 0)
+    data_offset = (header_end + dalign - 1) // dalign * dalign
 
     data_blob = bytearray()
     nodes = bytearray()

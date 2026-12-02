@@ -37,6 +37,11 @@ class Part:
         # game hides a material mt<route><a-h> at that offset and sweeps its mask open when the route opens.
         self.uvs2 = None
         self.mask_offset = None
+        # Baked shadows (kdx.terrainkit): the part's own Bake_*_b00 texture (PNG path), its uvs (float32 (n*3, 2)) and
+        # what the 3D view multiplies the colour by (float32 (n*3,)). None: the export's neutral bake.
+        self.bake = None
+        self.bake_uvs = None
+        self.preview_shade = None
 
     def reorder(self, order):
         """Corners in a new order (a winding flip): every per-corner array follows."""
@@ -45,6 +50,10 @@ class Part:
             self.colors = self.colors[order]
         if self.uvs2 is not None:
             self.uvs2 = self.uvs2[order]
+        if self.bake_uvs is not None:
+            self.bake_uvs = self.bake_uvs[order]
+        if self.preview_shade is not None:
+            self.preview_shade = self.preview_shade[order]
 
     @property
     def triangle_count(self):
@@ -55,6 +64,7 @@ class Part:
                  self.normals if normals is None else normals, self.uvs, self.texture, self.color, self.mode,
                  self.double_sided, self.colors)
         p.wrap, p.uvs2, p.mask_offset = self.wrap, self.uvs2, self.mask_offset
+        p.bake, p.bake_uvs, p.preview_shade = self.bake, self.bake_uvs, self.preview_shade
         return p
 
 

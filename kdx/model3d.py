@@ -36,9 +36,12 @@ import numpy as np
 
 from .objmodel import ObjError, ObjModel, Part
 
-FORMATS = "3D models (*.obj *.dae *.fbx *.brres *.arc);;Wavefront OBJ (*.obj);;COLLADA (*.dae);;FBX (*.fbx);;" \
-          "Wii model (*.brres *.arc)"
-EXTENSIONS = (".obj", ".dae", ".fbx", ".brres", ".arc")
+FORMATS = "3D models (*.glb *.gltf *.obj *.dae *.fbx *.blend *.3ds *.stl *.ply *.usd *.usdz *.x3d *.zip *.brres *.arc *.szs);;" \
+          "glTF (*.glb *.gltf);;Wavefront OBJ (*.obj);;COLLADA (*.dae);;FBX (*.fbx);;" \
+          "Blender and others, needs Blender (*.blend *.3ds *.stl *.ply *.usd *.usda *.usdc *.usdz *.x3d *.wrl *.abc);;" \
+          "Model archive (*.zip);;Wii model (*.brres *.arc);;Deluxe model archive (*.szs)"
+EXTENSIONS = (".obj", ".dae", ".fbx", ".brres", ".arc", ".szs", ".glb", ".gltf", ".zip", ".blend", ".3ds", ".stl", ".ply",
+              ".usd", ".usda", ".usdc", ".usdz", ".x3d", ".wrl", ".abc")
 
 
 class ModelError(ObjError):
@@ -57,19 +60,64 @@ def load(path, z_up=False, **kw):
     their own up axis (z_up=True still turns them, for files that state it wrongly)."""
     path = Path(path)
     ext = path.suffix.lower()
+    from . import modelimport
     if ext == ".obj":
         return ObjModel.load(path, z_up=z_up)
-    if ext == ".dae":
-        model = load_dae(path)
+    if ext == ".kdxterrain":                    # the terrain builder's islands (kdx.terrainkit), built on loading
+        from . import terrainkit
+        return terrainkit.load(path)
+    if ext in modelimport.ARCHIVE_EXTENSIONS:
+        return modelimport.load_zip(path, z_up=z_up, **kw)
+    if ext in modelimport.GLTF_EXTENSIONS:
+        model = modelimport.load_gltf(path)
+    elif ext in modelimport.BLENDER_EXTENSIONS:
+        model = modelimport.load_with_blender(path)
+    elif ext == ".dae":
+        try:
+            model = load_dae(path)
+        except ModelError:
+            if not modelimport.find_blender():
+                raise
+            model = modelimport.load_with_blender(path)
     elif ext == ".fbx":
-        model = load_fbx(path)
+        try:
+            model = load_fbx(path)
+        except ModelError:                      # e.g. an FBX version or feature this reader does not know
+            if not modelimport.find_blender():
+                raise
+            model = modelimport.load_with_blender(path)
     elif ext in (".brres", ".arc"):
         model = load_brres(path, **kw)
+    elif ext == ".szs":
+        model = load_switch(path)
     else:
         raise ModelError("%s: unsupported model format (use %s)." % (path.name, ", ".join(EXTENSIONS)))
-    if z_up and ext in (".dae", ".fbx"):
+    if z_up and ext in (".dae", ".fbx", ".glb", ".gltf") + modelimport.BLENDER_EXTENSIONS:
         model = model.transformed(Z_UP_TO_Y_UP)
     return model
+
+
+def load_switch(path):
+    """A Deluxe model archive (romfs/Model/*.Nin_NX_NVN.szs: cobKinokoRed, cobKoopaShip...) as an ObjModel: every
+    shape in its bind pose with its albedo texture, read like a world's shapes (kdx.worldedit.world_shapes)."""
+    from . import archive, bfres, worldedit
+    from .objmodel import ObjModel
+    entries, _info, _ = archive.read_szs(path)
+    blob = next((d for n, d in entries if n.lower().endswith(".bfres")), None)
+    if blob is None:
+        raise ModelError("%s holds no .bfres model." % Path(path).name)
+
+    class _Archive:
+        pass
+    arc = _Archive()
+    arc.id = Path(path).name.split(".")[0]
+    arc.path = Path(path)
+    arc.bfres_bytes = bytearray(blob)
+    arc.model = bfres.BfresFile.parse(bytes(blob))
+    parts = [p for _m, _s, _mat, p in worldedit.world_shapes(arc)]
+    if not parts:
+        raise ModelError("%s has no triangles." % Path(path).name)
+    return ObjModel(parts)
 
 
 Z_UP_TO_Y_UP = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], np.float64)   # (x, y, z) -> (x, z, -y)

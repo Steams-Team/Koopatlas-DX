@@ -245,6 +245,11 @@ if w1p:
     check("slot hook: Toad houses and enemy courses never lend unless told (Fr)",
           all(v is None or v[1] not in range(23, 34) for v in R.global_slot_plan({1: (["Fq05", "W101"], {0}, set())}).values()))
 
+_bo = ["W101", "connectW2", "RW101W102", "F001", "K002"]
+check("bones: a path walk that ends the bone list is caught and moved (game reads past it, 0x60182E04)",
+      W.World._walk_at_end(_bo) == ["RW101W102", "F001", "K002"] and W.World._walk_at_end(_bo[:-2] + ["W102"]) == []
+      and any("ends the model's bone list" in m for m in R.path_problems(R.paths_from_bones(_bo), _bo)))
+
 passed = sum(ok for _, ok in results)
 print("\n%d/%d passed" % (passed, len(results)))
 sys.exit(0 if passed == len(results) else 1)

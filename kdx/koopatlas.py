@@ -121,6 +121,16 @@ def track(anim):
     return [a[0], a[1], float(a[2]), a[3], float(a[4]), float(a[5]), float(a[6] or 0), float(a[7] or 0)]
 
 
+def overlaps(a, b, inset=0.12):
+    """True when two doodads' boxes overlap by more than a thin edge (each box shrunk by `inset` of its size: painted
+    pictures rarely fill their box to the edge)."""
+    (ax, ay), (aw, ah) = a["position"], a["size"]
+    (bx, by), (bw, bh) = b["position"], b["size"]
+    ax0, ay0, ax1, ay1 = ax + aw * inset, ay + ah * inset, ax + aw * (1 - inset), ay + ah * (1 - inset)
+    bx0, by0, bx1, by1 = bx + bw * inset, by + bh * inset, bx + bw * (1 - inset), by + bh * (1 - inset)
+    return ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1
+
+
 def moves(doodad):
     return any(track(a)[0] in ("Loop", "Reversible Loop") for a in doodad.get("animations", []))
 
@@ -416,10 +426,18 @@ def load_game_texture(maps_dir, name):
     """The tileset texture Maps/Texture/<name>.bin(.LZ) as a QImage, or None."""
     for f in (Path(maps_dir) / "Texture" / (name + ".bin.LZ"), Path(maps_dir) / "Texture" / (name + ".bin")):
         if f.exists():
-            raw = lz11(f.read_bytes())
-            rgba8 = "RGBA8" in name or len(raw) % (896 * 28 * 2) != 0
-            return _qimage(_gx_rgba8(raw, 896) if rgba8 else _gx_rgb5a3(raw, 896))
+            return load_texture_file(f)
     return None
+
+
+def load_texture_file(f):
+    """One tileset texture file (.bin, LZ11-compressed or not; RGB5A3, or RGBA8 for the _RGBA8 sets) as a QImage."""
+    f = Path(f)
+    raw = lz11(f.read_bytes())
+    if len(raw) < 896 * 28 * 2:
+        return None
+    rgba8 = "RGBA8" in f.name or len(raw) % (896 * 28 * 2) != 0
+    return _qimage(_gx_rgba8(raw, 896) if rgba8 else _gx_rgb5a3(raw, 896))
 
 
 def read_kpbin(path):
@@ -554,16 +572,51 @@ class Painter:
         self.standin.add(name)
         standin_layer(pt, layer)
 
-    def doodads(self, pt, doodads, animated_out=None):
+    def soft(self, ref):
+        """Whether doodad image `ref` is drawn half see-through (over 15% of its visible pixels part clear)."""
+        cache = self.__dict__.setdefault("_soft", {})
+        if ref not in cache:
+            import numpy as np
+            from PyQt5 import QtGui
+            im = self.defs[ref][1].convertToFormat(QtGui.QImage.Format_ARGB32)
+            ptr = im.constBits()
+            ptr.setsize(im.byteCount())
+            a = np.frombuffer(bytes(ptr), np.uint8).reshape(im.height(), im.bytesPerLine() // 4, 4)[:, :im.width(), 3]
+            vis = int((a > 16).sum())
+            # half see-through all over (fog, shadows, the sunken airship), not just soft at its edges: a cut-out quad
+            # (alpha test at 0.5) would turn it into a blob. A pipe top with a soft rim (WSEL "cuuu") cuts cleanly.
+            soft = vis > 0 and int(((a > 16) & (a < 240)).sum()) > 0.15 * vis
+            cache[ref] = soft and int((a >= 128).sum()) < 0.85 * vis
+        return cache[ref]
+
+    def doodads(self, pt, doodads, animated_out=None, keep_order=False):
         from PyQt5 import QtCore
         for d in doodads:
             ref = d.get("sourceRef", -1)
             if not (0 <= ref < len(self.defs)) or self.defs[ref][1].isNull():
                 continue
+            st = final_state(d)
+            if st.get("Opacity", 100.0) <= 1.0 and not moves(d):
+                # gone once its play-once keys end: Newer's intro clouds fade 100 -> 0 as the map opens. Never part
+                # of the map; as a still quad over the trees they covered World 1 in grey clouds (2026-12-02)
+                continue
+            soft = self.soft(ref)          # associate layers too: World Select's ghost fog was dithered into dots
             if moves(d) and animated_out is not None:
+                if not soft:
+                    animated_out.append(d)
+                    continue
+                # a moving picture drawn half see-through (Newer's SunkenAirship, the shadow ovals) is painted into
+                # the ground as Newer draws it, keeping only its small bob: a quad of its own has no shader that
+                # blends in World 1 (its translucent programs all need a normal map) and the cut-out one made it
+                # ragged. Always painted, even over a moving picture: as a quad it could only be dithered, and
+                # World 1's big clouds covered the map in dots (2026-12-01)
+            if keep_order and not soft and animated_out is not None and any(overlaps(d, m, 0.04) for m in animated_out):
+                # a still doodad Newer draws over a moving one (W1's castle over its swaying trees): baked into the
+                # ground it would end up under the moving picture, so it becomes a (still) picture above it. Boxes barely
+                # shrunk: World Select's mushrooms and trees sway over most of the pipe tops Newer draws above them
+                d["_still"] = True
                 animated_out.append(d)
                 continue
-            st = final_state(d)
             op = st.get("Opacity", 100.0) / 100.0
             if op <= 0.01:
                 continue
@@ -670,16 +723,18 @@ def standin_layer(pt, layer):
 
 
 def render(data, tilesets_dir=None, scale=1.0, animated_out=None, report=None, game_dir=None, kpmap_path=None,
-           associates=None, painter_out=None):
+           associates=None, painter_out=None, sea=True):
     """The map as one QImage (scale x map pixels) and its origin (map pixels). Moving doodads are left out and listed in
     animated_out (as (doodad, layer name)) when it is given. associates: a dict that, when given, gets each associate
     layer drawn on its own instead ({index: (QImage, (x0, y0) map px)}), for paths that show their art when they open.
-    Missing tilesets are named in report (a list)."""
+    Missing tilesets are named in report (a list). sea: fill the space round the map with the sea colour of Newer's
+    background (BACKDROPS). Keep it: the world map does not clear the screen where nothing is drawn, so a map left
+    clear round its land smeared old frames across the void in game (2026-12-01)."""
     from PyQt5 import QtCore, QtGui
     x0, y0, x1, y1 = bounds(data)
     W, H = max(1, int((x1 - x0) * scale)), max(1, int((y1 - y0) * scale))
     img = QtGui.QImage(W, H, QtGui.QImage.Format_ARGB32_Premultiplied)
-    img.fill(QtGui.QColor(*BACKDROPS.get(Path(data.get("bgName", "")).stem.lower(), (0, 0, 0, 0))))
+    img.fill(QtGui.QColor(*(BACKDROPS.get(Path(data.get("bgName", "")).stem.lower(), (0, 0, 0, 0)) if sea else (0, 0, 0, 0))))
     pt = QtGui.QPainter(img)
     pt.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
     pt.scale(scale, scale)
@@ -720,7 +775,7 @@ def render(data, tilesets_dir=None, scale=1.0, animated_out=None, report=None, g
         if t == "tile_layer":
             P.tiles(pt, layer)
         elif t == "doodad_layer":
-            P.doodads(pt, layer.get("objects", []), moving)
+            P.doodads(pt, layer.get("objects", []), moving, keep_order=True)
         elif t == "path_layer":                               # what paths and nodes bring (shown once they open)
             for i, a in enumerate(data.get("associateLayers", [])):
                 assoc_layer(i, a)
@@ -733,6 +788,22 @@ def render(data, tilesets_dir=None, scale=1.0, animated_out=None, report=None, g
 
 
 BACKDROPS = {"water": (58, 132, 214, 255), "lava": (90, 20, 10, 255)}     # bgName -> sea colour behind the map
+
+
+def visible_box(img, origin):
+    """(x0, y0, x1, y1) in map pixels of an image's visible (not fully clear) pixels, the image's top left at
+    origin (map pixels, one image pixel each); None when nothing shows."""
+    import numpy as np
+    from PyQt5 import QtGui
+    im = img.convertToFormat(QtGui.QImage.Format_ARGB32)
+    ptr = im.constBits()
+    ptr.setsize(im.byteCount())
+    a = np.frombuffer(bytes(ptr), np.uint8).reshape(im.height(), im.bytesPerLine() // 4, 4)[:, :im.width(), 3]
+    rows, cols = np.nonzero(a.any(axis=1))[0], np.nonzero(a.any(axis=0))[0]
+    if not len(rows):
+        return None
+    return (origin[0] + int(cols[0]), origin[1] + int(rows[0]), origin[0] + int(cols[-1]) + 1,
+            origin[1] + int(rows[-1]) + 1)
 
 
 def associate_bounds(a):
@@ -845,8 +916,10 @@ def point_candidates(world, shown):
     """Deluxe point names for a Newer level, best first: its own number, the matching special, then any level. Only
     names ending in a digit: the game registers a path only between such names (0x60181FC0), so W10a-W10f can't be
     on a path; a world's tenth level takes a free special (ghost house, tower, airship) instead."""
+    from . import rules
     w = world
-    lv = ["W%d0%x" % (w, i) for i in range(1, 10)] + ["W%d%s" % (w, k) for k in ("G0", "T1", "T0", "A0")]
+    airship = ["W%dA0" % w] if "W%dA0" % w in rules.AIRSHIP_POINTS else []   # elsewhere W?A0 crashes (rules)
+    lv = ["W%d0%x" % (w, i) for i in range(1, 10)] + ["W%d%s" % (w, k) for k in ("G0", "T1", "T0")] + airship
     if 1 <= shown <= 9:
         return ["W%d0%x" % (w, shown)] + lv
     if shown == 20:
@@ -859,7 +932,7 @@ def point_candidates(world, shown):
     if shown == 25:
         return (["W8B1", "W8B0"] if w == 8 else []) + ["W%dC0" % w] + lv
     if shown == 27:
-        return ["W%dA0" % w] + lv
+        return airship + lv
     if shown in (29, 36, 37, 38):
         return ["W%dK%d" % (w, i) for i in range(1, 8)]
     return lv
@@ -890,7 +963,7 @@ DEPTH_STEP = 0.8          # tiles of height per Koopatlas ground level (its pain
 _LEVEL_WORDS = re.compile(r"\s*\b(ground|grass|sides?|walls?|edges?|rock|top|tops)\b\s*", re.I)
 
 
-def layer_heights(data, width, height, tx0, ty0, step):
+def layer_heights(data, width, height, tx0, ty0, step, levels_only=False):
     """Corner heights ((width+1)*(height+1) world units, or None) from a Koopatlas map's own ground levels.
 
     Koopatlas maps stack their ground in named levels, drawn bottom to top: Yoshi's Island has NewBeach, then Forest
@@ -949,6 +1022,8 @@ def layer_heights(data, width, height, tx0, ty0, step):
             grid[g] = np.maximum(grid[g], level[key])
     if not top.any():
         return None
+    if levels_only:
+        return top, face
     tile = top.astype(np.float32) * step
     corner = np.zeros((height + 1, width + 1), np.float32)
     for dy in (0, 1):                                 # a corner is as high as the highest plateau top touching it
@@ -976,8 +1051,219 @@ def layer_heights(data, width, height, tx0, ty0, step):
     return [float(v) for v in corner.reshape(-1)]
 
 
+HOUSE_DOODAD = re.compile(r"shop|challenge ?house|note ?house|yoshi ?house|toad ?house|kinoko ?house|music ?house", re.I)
+HOUSE_MODEL_WIDTH = 92.0          # world units: Deluxe's cobKinokoRed is 92 wide, 110 tall
+
+
+SHORE_RISE = 0.4                 # tiles: land stands this far above the sea
+SHORE_BEVEL = 1.5                # tiles: the beach slopes down to the sea over this width
+
+
+def shore_heights(data, width, height, tx0, ty0, rise, bevel=SHORE_BEVEL):
+    """Corner heights ((width+1)*(height+1) world units, or None): every tile a ground tile layer covers stands `rise`
+    above the sea, sloping down to it over `bevel` tiles at the shore. The painted cliffs and tops stay as drawn; the
+    island gets a real edge against the water (a flat map read as a decal in game, 2026-11-29)."""
+    import numpy as np
+    land = np.zeros((height, width), bool)
+    for layer in data.get("layers", []):
+        if layer.get("_t") != "tile_layer" or not layer.get("tileset") or not layer.get("_visible", True):
+            continue
+        for o in layer.get("objects", []):
+            if o.get("_t") != "object":
+                continue
+            (x, y), (w, h) = o["position"], o["size"]
+            x0, y0 = max(0, x - tx0), max(0, y - ty0)
+            x1, y1 = min(width, x - tx0 + w), min(height, y - ty0 + h)
+            if x0 < x1 and y0 < y1:
+                land[y0:y1, x0:x1] = True
+    if not land.any() or land.all():
+        return None
+    # distance (tiles) from the sea, by repeated erosion, at quarter-tile steps through the corner grid
+    corner = np.zeros((height + 1, width + 1), bool)
+    corner[:-1, :-1] |= land; corner[1:, :-1] |= land; corner[:-1, 1:] |= land; corner[1:, 1:] |= land
+    dist = np.zeros(corner.shape, np.float32)
+    cur = corner.copy()
+    steps = int(math.ceil(bevel)) + 1
+    for k in range(1, steps + 1):
+        dist[cur] = k
+        nxt = cur.copy()
+        nxt[1:] &= cur[:-1]; nxt[:-1] &= cur[1:]; nxt[:, 1:] &= cur[:, :-1]; nxt[:, :-1] &= cur[:, 1:]
+        cur = nxt
+    t = np.clip((dist - 1.0) / max(bevel, 1e-3), 0.0, 1.0)
+    hts = rise * t * t * (3.0 - 2.0 * t)                  # smoothstep: a soft beach, flat on top
+    return [float(v) for v in hts.reshape(-1)]
+
+
+def cliff_warp(data, width, height, tx0, ty0, unit):
+    """(corner heights in world units, corner z shifts in tiles), each (width+1)*(height+1), or None: a Koopatlas map's
+    raised ground stood up in 3D with real cliffs.
+
+    Koopatlas paints a raised piece of ground as a group of tile layers: its top (Grass) and, below the top's front
+    edge, its cliff face (Ground), for a straight-down camera. Going up each column of the picture, a run of a group's
+    cliff tiles with that group's top just above it becomes a vertical wall standing where the face's bottom is painted:
+    the top is raised by the wall's height and moved that many tiles towards the camera (z shift), so the face's pixels
+    cover the wall. A ladder painted on the face then runs straight up the wall from the ground to the top: a real climb
+    in Deluxe (its ends less than 3 units apart in x and z, F0322). The raise ends where the group's tiles end (the
+    back of a raised top is not painted), so the sea and the ground behind stay where they are. Wall height: the
+    median depth of the group's painted faces (Newer draws a cliff about as tall as it is deep)."""
+    import numpy as np
+    order, parts = [], {}
+    for layer in reversed(data.get("layers", [])):
+        if layer.get("_t") != "tile_layer" or not layer.get("tileset") or not layer.get("_visible", True):
+            continue
+        role = _role(layer)
+        if role not in ("top", "cliff") or not _LEVEL_WORDS.search(layer.get("name", "")):
+            continue
+        key = _LEVEL_WORDS.sub(" ", layer.get("name", "")).strip().lower()
+        if key not in parts:
+            order.append(key)
+            parts[key] = []
+        parts[key].append((role, layer))
+    if not order:
+        return None
+
+    def cover(layers):
+        g = np.zeros((height, width), bool)
+        for layer in layers:
+            for o in layer.get("objects", []):
+                if o.get("_t") != "object":
+                    continue
+                (x, y), (w, h) = o["position"], o["size"]
+                x0, y0 = max(0, x - tx0), max(0, y - ty0)
+                x1, y1 = min(width, x - tx0 + w), min(height, y - ty0 + h)
+                if x0 < x1 and y0 < y1:
+                    g[y0:y1, x0:x1] = True
+        return g
+    tops = [cover([l for r, l in parts[k] if r == "top"]) for k in order]
+    cliffs = [cover([l for r, l in parts[k] if r == "cliff"]) for k in order]
+    cliff_g = np.full((height, width), -1, np.int16)  # the topmost (last drawn) group whose cliff covers a tile
+    for g, m in enumerate(cliffs):
+        cliff_g[m] = g
+
+    def runs(col):
+        """{bottom row: (top row, group)} of the cliff runs in a column that have their group's top just above."""
+        out, r = {}, height - 1
+        while r >= 0:
+            g = int(cliff_g[r, col])
+            if g >= 0:
+                r1 = r
+                while r1 >= 0 and cliff_g[r1, col] == g:
+                    r1 -= 1
+                if r1 >= 0 and tops[g][r1, col] and r - r1 >= 1:
+                    out[r] = (r1 + 1, g)
+                r = r1
+                continue
+            r -= 1
+        return out
+    allruns = [runs(c) for c in range(width)]
+    depth = {}
+    for rs in allruns:
+        for b, (a, g) in rs.items():
+            depth.setdefault(g, []).append(b - a + 1)
+    if not depth:
+        return None
+    move = {g: float(np.median(v)) for g, v in depth.items()}   # tiles: a raised top moves as one piece (no shear)
+    wall = {g: move[g] * unit for g in move}
+    H = np.zeros((height + 1, width), np.float32)
+    Z = np.zeros((height + 1, width), np.float32)
+    for c in range(width):
+        rs, stack = allruns[c], []                    # stack: (group, wall height, tiles moved)
+        hsum = zsum = 0.0
+        r = height - 1
+        while r >= 0:
+            if r in rs:                               # a wall: rows a..r stand up at corner r + 1
+                a, g = rs[r]
+                n = r - a + 1
+                hb, zb, zt = hsum, (r + 1) + zsum, a + zsum + move[g]   # the wall leans where its face is deeper or
+                for cr in range(a, r + 2):                              # shallower than the group's usual one
+                    f = (r + 1 - cr) / float(n)
+                    H[cr, c] = hb + wall[g] * f
+                    Z[cr, c] = zb + (zt - zb) * f - cr
+                stack.append((g, wall[g], move[g]))
+                hsum += wall[g]
+                zsum += move[g]
+                r = a - 1
+                continue
+            while stack and not (tops[stack[-1][0]][r, c] or cliffs[stack[-1][0]][r, c]):
+                _g, dh, dz = stack.pop()              # past the back of a raised top: down again
+                hsum -= dh
+                zsum -= dz
+            H[r, c], Z[r, c] = hsum, zsum
+            r -= 1
+    hc = np.zeros((height + 1, width + 1), np.float32)
+    zc = np.zeros((height + 1, width + 1), np.float32)
+    hc[:, 0], zc[:, 0] = H[:, 0], Z[:, 0]
+    hc[:, -1], zc[:, -1] = H[:, -1], Z[:, -1]
+    take = H[:, :-1] >= H[:, 1:]                      # between two columns the higher wins: wall edges stay sharp
+    hc[:, 1:-1] = np.where(take, H[:, :-1], H[:, 1:])
+    zc[:, 1:-1] = np.where(take, Z[:, :-1], Z[:, 1:])
+    return [float(v) for v in hc.reshape(-1)], [float(v) for v in zc.reshape(-1)]
+
+
+def node_art_offset(p):
+    """(dx, dy) in tiles from a map's level points to the middle of the round path patches painted under them (Newer
+    YoshiIsland: 0.09, 0.28: its circles sit a little right of and below the node positions), or (0, 0) when the
+    levels do not agree (spread over 0.15 tiles) or there are too few."""
+    from . import rules
+    import numpy as np
+    if not p.picture:
+        return 0.0, 0.0
+    try:
+        from PIL import Image
+        a = np.asarray(Image.open(p.picture["path"]).convert("RGB")).astype(np.int32)
+    except Exception:
+        return 0.0, 0.0
+    sx, sy = a.shape[1] / float(p.width), a.shape[0] / float(p.height)
+    offs = []
+    for q, n in p.nodes.items():
+        if not rules.level_file(q):
+            continue
+        cx, cy, r = n["x"] * sx, n["y"] * sy, int(1.2 * sx)
+        x0, y0 = max(0, int(cx - r)), max(0, int(cy - r))
+        c = a[y0:int(cy + r), x0:int(cx + r)]
+        m = (c[..., 0] > 190) & (c[..., 1] > 120) & (c[..., 1] < 200) & (c[..., 2] < 110)   # the paths' orange
+        if m.sum() < 30:
+            continue
+        ys, xs = np.nonzero(m)
+        offs.append(((xs.mean() + x0 - cx) / sx, (ys.mean() + y0 - cy) / sy))
+    if len(offs) < 5:
+        return 0.0, 0.0
+    o = np.asarray(offs)
+    med = np.median(o, axis=0)
+    close = o[np.all(np.abs(o - med) < 0.15, axis=1)]
+    if len(close) < max(5, len(o) // 2) or np.hypot(*med) < 0.08:
+        return 0.0, 0.0
+    m = close.mean(axis=0)
+    return round(float(m[0]), 3), round(float(m[1]), 3)
+
+
+def building_doodads(data, kind="house"):
+    """[(layer, doodad, name, (cx, bottom y, width) in map pixels)] of the still doodads that draw a house (Newer's
+    shop, challenge house, Yoshi house...): flat art in the baked picture, where Deluxe can stand a 3D Toad house."""
+    defs = doodad_images(data)
+    out = []
+    for layer in data.get("layers", []):
+        for o in layer.get("objects", []) + layer.get("doodads", []):
+            if o.get("_t") != "doodad" or o.get("animations"):
+                continue
+            ref = o.get("sourceRef")
+            try:
+                nm = defs[ref][0]
+            except (IndexError, KeyError, TypeError):
+                continue
+            if kind == "castle":
+                hit = re.search(r"castle|fortress|keep", nm or "", re.I)
+            else:
+                hit = HOUSE_DOODAD.search(nm or "") and not re.search(r"castle|tower|ship|dock", nm, re.I)
+            if hit:
+                (x, y), (w, h) = o["position"], o["size"]
+                out.append((layer, o, nm, (x + w / 2.0, y + h, w)))
+    return out
+
+
 def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=True, course_exists=None,
-               game_dir=None, reveal=True, region=None, name=None, depth=False, stretch=2.0):
+               game_dir=None, reveal=True, region=None, name=None, depth=False, stretch=1.0, house_model=None,
+               shore=False, castle_model=None, tilt=58.0, sea=True):
     """A World Maker project from a .kpmap: picture, moving images, points, routes, unlocks and music. Pictures go into
     out_dir. fit_slots: levels whose course the game keeps no clear for in this world take the names of free ones
     that it does (W101-W105 in World 1), so their exits open paths. Returns (project2d.Project, report:
@@ -1005,9 +1291,43 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
         if t not in warn_seen:
             warn_seen.add(t)
             report["warnings"].append(t)
+    houses = []
+    if house_model:                                      # flat house art -> a real Toad house model (below)
+        houses = building_doodads(data)
+        for layer, o, _nm, _box in houses:
+            for key in ("objects", "doodads"):
+                if o in layer.get(key, []):
+                    layer[key] = [x for x in layer[key] if x is not o]
+    castles = []
+    if castle_model:                                     # flat castle art -> the template world's own castle
+        castles = building_doodads(data, "castle")
+        for layer, o, _nm, _box in castles:
+            for key in ("objects", "doodads"):
+                if o in layer.get(key, []):
+                    layer[key] = [x for x in layer[key] if x is not o]
     missing, animated, painters, assoc = [], [], [], {}
     img, (ox, oy) = render(data, tilesets_dir, 1.0, animated, missing, game_dir=game_dir, kpmap_path=path,
-                           associates=assoc if reveal else None, painter_out=painters)
+                           associates=assoc if reveal else None, painter_out=painters, sea=sea)
+    if not sea:
+        # Without its sea a map is its land: cropped to what shows (ground, path art and points, a tile round them),
+        # the ground texture spends the archive's texture memory on the land (Yoshi's Island was 88% clear).
+        boxes = [b for b in [visible_box(img, (ox, oy))] + [visible_box(a_img, a_org) for a_img, a_org in assoc.values()]
+                 if b]
+        nodes = path_layer(data)["nodes"]
+        boxes += [(n["position"][0], n["position"][1], n["position"][0], n["position"][1]) for n in nodes]
+        if boxes:
+            m = TILE_PX
+            crop = (min(b[0] for b in boxes) - m, min(b[1] for b in boxes) - m,
+                    max(b[2] for b in boxes) + m, max(b[3] for b in boxes) + m)
+            if data.get("_crop"):                    # one world of a shared map: within its own part
+                c = data["_crop"]
+                crop = (max(crop[0], c[0]), max(crop[1], c[1]), min(crop[2], c[2]), min(crop[3], c[3]))
+            x0_, y0_, x1_, y1_ = bounds(data)
+            if (crop[2] - crop[0]) * (crop[3] - crop[1]) < 0.95 * (x1_ - x0_) * (y1_ - y0_):
+                data["_crop"] = crop
+                missing, animated, painters, assoc = [], [], [], {}
+                img, (ox, oy) = render(data, tilesets_dir, 1.0, animated, missing, game_dir=game_dir, kpmap_path=path,
+                                       associates=assoc if reveal else None, painter_out=painters, sea=sea)
     report["summary"].append("Ground drawn from %s." % painters[0].source())
     if painters[0].standin:
         warn("no tiles for %s: drawn as a stand-in from the tile shapes (pick the mod's Riivolution folder, which has "
@@ -1029,7 +1349,26 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
     p.picture = {"path": str(pic_path.resolve())}
     p.reveal_style = "sweep"
     p.depth_stretch = float(stretch)                     # drawn for Koopatlas's straight-down camera (see Project.stretched)
-    if depth:                                            # the map's ground levels as real heights (3D view, game)
+    p.tilt = float(tilt)                                 # ... and shown face-on to the game's camera (Project.tilted)
+    if not sea:
+        p.sea_colour = "transparent"                     # the export keeps the space round the land clear
+    if tilt:
+        report["summary"].append("Face-on: the map leans back %g degrees towards the game's camera, so Newer's painting "
+                                 "reads as it does in Newer (its depth is in the art)." % tilt)
+    walls = cliff_warp(data, W, H, int(round(x0 / TILE_PX)), int(round(y0 / TILE_PX)), p.tile_size) if depth else None
+    if walls is not None:                                # raised tops, painted cliff faces as vertical walls
+        p.heights, p.cliff_shift = walls
+        report["summary"].append("Depth: the map's ground levels are raised, their painted cliff faces stand up as "
+                                 "walls (ladders on them climb).")
+    shore_hs = None
+    if shore:                                            # the island stands above the sea, with a beach slope
+        hs = shore_heights(data, W, H, int(round(x0 / TILE_PX)), int(round(y0 / TILE_PX)), SHORE_RISE * p.tile_size)
+        if hs is not None:
+            shore_hs = hs
+            p.heights = [a + b for a, b in zip(p.heights, hs)] if p.heights is not None else hs
+            report["summary"].append("Shore: the land stands %.1f tiles above the sea and slopes down to it over %.1f "
+                                     "tiles." % (SHORE_RISE, SHORE_BEVEL))
+    if depth == "slopes":                                # older look: painted faces as slopes
         hs = layer_heights(data, W, H, int(round(x0 / TILE_PX)), int(round(y0 / TILE_PX)), DEPTH_STEP * p.tile_size)
         if hs is not None and any(hs):
             p.heights = hs
@@ -1056,7 +1395,7 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
                            "name": dname, "path": saved[ref], "x": T(x + w / 2.0, ox), "y": T(y + h / 2.0, oy),
                            "w": w / float(TILE_PX), "h": h / float(TILE_PX), "angle": float(d.get("angle", 0)),
                            "anim": "keys", "tracks": [track(a) for a in d.get("animations", [])],
-                           "strip": 1, "speed": 1.0, "amount": 1.0})
+                           "strip": 1, "speed": 1.0, "amount": 1.0, **({"quad": True} if d.get("_still") else {})})
 
     # nodes -> points
     pl = path_layer(data)
@@ -1174,6 +1513,10 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
             continue
         kp = path_kind(pth.get("animation", 0))
         rid = p.add_route(a, b, ROUTE_OF.get(kp, "道"))
+        spd = float(pth.get("movementSpeed", 1.0) or 1.0)
+        if abs(spd - 1.0) > 1e-3:                       # Koopatlas's per-path speed (1.0 normal, 2.0 double)
+            next(x for x in p.routes if x["id"] == rid)["speed"] = max(0.25, min(5.0, spd))
+            kinds_used["speed"] = kinds_used.get("speed", 0) + 1
         if kp != "Walk":
             r = next(x for x in p.routes if x["id"] == rid)
             r["kp"] = kp
@@ -1182,9 +1525,24 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
             kinds_used[kp] = kinds_used.get(kp, 0) + 1
 
     if kinds_used:
-        report["summary"].append("Path kinds: " + "; ".join("%d %s -> %s" % (n, k, KP_PATHS[k][2]) for k, n in
-                                                            sorted(kinds_used.items())) + ".")
+        n_speed = kinds_used.pop("speed", 0)
+        if kinds_used:
+            report["summary"].append("Path kinds: " + "; ".join("%d %s -> %s" % (n, k, KP_PATHS[k][2]) for k, n in
+                                                                sorted(kinds_used.items())) + ".")
+        if n_speed:
+            report["summary"].append("%d paths keep their Koopatlas speed (Speed in the path panel; in game it needs "
+                                     "the framework's map-speed hook)." % n_speed)
     fixed = fix_directions(p)
+    if p.cliff_shift is not None:                        # the walls move points: check where they stand in the game
+        import copy as _copy
+        saved = (_copy.deepcopy(p.nodes), _copy.deepcopy(p.routes))
+        more = fix_directions(p, world=True)
+        if rules.heading_clashes([r["id"] for r in p.routes], {q: p.world_position(q) for q in p.nodes}):
+            p.nodes, p.routes = saved                    # the walls leave roads that cannot be told apart: flat
+            p.cliff_shift, p.heights = None, shore_hs
+            warn("the cliffs were left flat: standing them up made two roads leave a point the same way")
+        else:
+            fixed += more
     if fixed:
         report["summary"].append("%d roads got a short bend so no point has two roads leaving the same way (the game "
                                  "keeps one per direction)." % fixed)
@@ -1199,8 +1557,32 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
     point_ids = [r[1] for r in rows]
     level_names = {tuple(nodes[i]["level"][:2]): kp_name[i] for i in assign if kp_name.get(i) == assign[i]}
     opened = 0
-    for pid_path, walk in rules.map_paths(rows, p.route_rows()):
-        spec = seg_spec.get((walk[0], walk[1])) if len(walk) > 1 else None
+    from_kp = set(kp_name.values())
+    all_paths = rules.map_paths(rows, p.route_rows())
+    # paths cut off from the start (Newer reaches W1's beach stops F103-F104 / F108-F109 by pipes from other maps)
+    # open nothing: their unlocks only took the game's few slots (W107 and W108 opened five points, the game keeps four)
+    link = {}
+    for pid_, _w in all_paths:
+        a_, b_ = pid_[1:5], pid_[5:9]
+        link.setdefault(a_, set()).add(b_)
+        link.setdefault(b_, set()).add(a_)
+    start_q = p.start_node()
+    reach, todo = set(), [start_q] if start_q else []
+    while todo:
+        q_ = todo.pop()
+        if q_ not in reach:
+            reach.add(q_)
+            todo += list(link.get(q_, ()))
+    for pid_path, walk in all_paths:
+        if reach and pid_path[1:5] not in reach and pid_path[5:9] not in reach:
+            continue
+        # the bends added so no two roads leave a point the same way (fix_directions) are not Koopatlas nodes: match
+        # the path by its Koopatlas nodes, or its spec was lost and it stayed open from the start (W1's road from
+        # Springwater Swamp, W103: beating it opened nothing and the road on was walkable at once, 2026-12-01)
+        # (map_paths gives the points between the ends; the ends are in the path's name, R<from><to>: a path with
+        # fewer than two points between them always missed and stayed open from the start)
+        kw = [q for q in [pid_path[1:5]] + list(walk) + [pid_path[5:9]] if q in from_kp]
+        spec = next((seg_spec[(x, y)] for x, y in zip(kw, kw[1:]) if (x, y) in seg_spec), None)
         terms = [t for t in _spec_terms(spec, level_names, warn) if t[0] in point_ids]
         if not terms:
             continue
@@ -1210,6 +1592,15 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
         except unlocks.UnlockError as e:
             warn("%s: %s" % (pid_path, e))
     for r in rows:
+        for col in (3, 6):                               # the game keeps 4 opened nodes per exit (a 5th wraps onto
+            got = rules.split(r[col]) if len(r) > col else []     # the 1st): path stops go first, levels stay
+            if len(got) > rules.MAX_UNLOCK_NODES:
+                keep = [q for q in got if q[0] not in "FK"] + [q for q in got if q[0] in "FK"]
+                drop = keep[rules.MAX_UNLOCK_NODES:]
+                keep = [q for q in got if q not in drop]
+                r[col] = ",".join(keep)
+                warn("%s opens %d points on its %s exit; the game keeps %d, so %s left the list (their roads still open)"
+                     % (r[1], len(got), "normal" if col == 3 else "secret", rules.MAX_UNLOCK_NODES, ", ".join(drop)))
         if r[1] in p.nodes:
             p.nodes[r[1]]["row"] = [p.nodes[r[1]]["row"][0]] + list(r[1:9])
 
@@ -1284,6 +1675,7 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
             except KoopatlasError:
                 pass
         p.nodes[q]["note"] = "Koopatlas: to %s" % title
+        p.nodes[q]["kp_change"] = [dname, n.get("foreignID"), n.get("mapID")]   # paired into Fw pipes (newerport)
         links.append("%s -> %s" % (q, title))
     if links:
         report["summary"].append("Map changes: %s. In Deluxe a world leads on to the next from its castle (Map > Castle "
@@ -1305,6 +1697,73 @@ def import_map(path, out_dir, world=1, tilesets_dir=None, scale=1.0, fit_slots=T
         p.music = mt
     elif mt:
         warn("music track %d is a Newer track: pick a Deluxe one in Map > Music" % mt)
+    art_dx, art_dy = node_art_offset(p)
+    if art_dx or art_dy:                                 # Newer's painted circles sit a little off its node positions
+        for n in p.nodes.values():
+            n["x"] += art_dx
+            n["y"] += art_dy
+        report["summary"].append("Points moved %.2f, %.2f tiles onto the painted circles (measured on the levels)." % (
+            art_dx, art_dy))
+    groups = []                                          # pieces of one castle (Newer's keep is six KeepBody pieces)
+    for _layer, _o, nm, (cx, by, w) in castles:
+        for g in groups:
+            if abs(g["cx"] - cx) < 16 * TILE_PX and abs(g["by"] - by) < 16 * TILE_PX:
+                x0_, x1_ = min(g["cx"] - g["w"] / 2, cx - w / 2), max(g["cx"] + g["w"] / 2, cx + w / 2)
+                g.update(cx=(x0_ + x1_) / 2, w=x1_ - x0_, by=max(g["by"], by))
+                break
+        else:
+            groups.append({"nm": nm, "cx": cx, "by": by, "w": w})
+    for g in groups:
+        nm, cx, by, w = g["nm"], g["cx"], g["by"], g["w"]
+        ts = p.tile_size
+        x, y = T(cx, ox), T(by, oy)
+        if not (0.0 <= x <= W and 0.0 <= y <= H):
+            continue
+        near = sorted((math.hypot(n["x"] - x, n["y"] - y), q) for q, n in p.nodes.items() if n["kind"] == "castle")
+        cm = castle_model
+        s = min(1.6, max(0.5, w / float(TILE_PX) * ts / max(1.0, cm["width"])))
+        if near and near[0][0] < 8.0:
+            n = p.nodes[near[0][1]]
+            x, y = n["x"], n["y"] - (cm["front"] * s + 8.0) / ts    # behind the castle point, its door to the camera
+        cx_, by_, cz_ = cm["centre"]
+        h = p.height_at(min(max(x, 0.0), W), min(max(y, 0.0), H))
+        p.add_object(cm["path"], position=(x * ts - cx_ * s, h - by_ * s, y * ts - cz_ * s), scale=s,
+                     name="Castle (%s)" % nm)
+        report["summary"].append("Castle: Newer's flat %s picture is the template world's own 3D castle instead." % nm)
+    if houses:
+        ts = p.tile_size
+        placed = []
+        for _layer, _o, nm, (cx, by, w) in houses:
+            x, y = T(cx, ox), T(by, oy)
+            if not (0.0 <= x <= W and 0.0 <= y <= H):
+                continue                                 # another world's part of a shared map
+            near = sorted((math.hypot(n["x"] - x, n["y"] - y), q) for q, n in p.nodes.items() if n["kind"] == "toad")
+            s = min(1.15, max(0.8, w / float(TILE_PX) * ts / HOUSE_MODEL_WIDTH))
+            if near and near[0][0] < 6.0:                # beside the house point, on a side no road leaves by
+                q = near[0][1]
+                n = p.nodes[q]
+                used = set()
+                for r in p.routes:
+                    ends = rules.route_ends(r["id"]) or ()
+                    if q in ends:
+                        o = p.nodes[ends[1] if ends[0] == q else ends[0]]
+                        dx, dy = o["x"] - n["x"], o["y"] - n["y"]
+                        used.add(("east" if dx > 0 else "west") if abs(dx) > abs(dy) else ("south" if dy > 0 else "north"))
+                back = (40.0 * s + 8.0) / ts                 # the model's front is 37 units ahead of its origin
+                side = (50.0 * s + 8.0) / ts                 # and it is 46 units to each side
+                for d, (ddx, ddy) in (("north", (0.0, -back)), ("west", (-side, -0.3)), ("east", (side, -0.3)),
+                                      ("south", (0.0, back + 1.0))):
+                    if d not in used:
+                        x, y = n["x"] + ddx, n["y"] + ddy
+                        break
+                else:
+                    x, y = n["x"], n["y"] - back
+            p.add_object(house_model, position=(x * ts, p.height_at(x, y), y * ts), scale=s,
+                         name="Toad house (%s)" % nm)
+            placed.append(nm)
+        if placed:
+            report["summary"].append("Houses: %d of Newer's flat house pictures (%s) are Deluxe's 3D Toad house "
+                                     "instead." % (len(placed), ", ".join(sorted(set(placed)))))
     levels = sum(1 for q in p.nodes if rules.level_file(q))
     report["summary"] += [
         "%s: %d x %d tiles, %d points (%d levels, %d bends), %d routes, %d paths with unlocks, %d moving images." % (
@@ -1335,19 +1794,28 @@ def _kind_of(pid):
     return "stop"
 
 
-def fix_directions(p, step=0.8, rounds=200):
+def fix_directions(p, step=0.8, rounds=200, world=False):
     """Give one of every two roads that leave a point the same compass way (north / south / east / west) a bend a
-    little to a free side, so the game keeps both (one link per direction, 0x60178558). Returns the bends added."""
+    little to a free side, so the game keeps both (one link per direction, 0x60178558). Returns the bends added.
+    world: judge by where the points stand in the game (a map with walls moves them, Project.shift_at); the bends get
+    that place as their own ("pos"). Climbs are never the road bent."""
     from . import rules
     ts = p.tile_size
     vec = {"north": (0, -1), "south": (0, 1), "east": (1, 0), "west": (-1, 0)}
-    added = 0
+    added, tried = 0, set()
     for _ in range(rounds):
-        pos = {q: (n["x"] * ts, 0.0, n["y"] * ts) for q, n in p.nodes.items()}
+        if world:
+            pos = {q: p.world_position(q) for q in p.nodes}
+        else:
+            pos = {q: (n["x"] * ts, 0.0, n["y"] * ts) for q, n in p.nodes.items()}
         clashes = rules.heading_clashes([r["id"] for r in p.routes], pos)
+        clashes = {k: v for k, v in clashes.items() if k not in tried}
         if not clashes:
             break
         (pt, h), rids = sorted(clashes.items())[0]
+        tried.add((pt, h))
+        climb = {r["id"] for r in p.routes if r.get("kp", "").startswith("Ladder") or r.get("type", "").startswith("\u306f\u3057\u3054")}
+        rids = [x for x in rids if x in climb] + [x for x in rids if x not in climb]   # the last one is bent
         used = {rules.heading(pos[pt], pos[o]) for r in p.routes for o in [x for x in rules.route_ends(r["id"]) if x != pt]
                 if pt in rules.route_ends(r["id"])}
         free = [d for d in ("east", "west", "north", "south") if d not in used]
@@ -1357,14 +1825,23 @@ def fix_directions(p, step=0.8, rounds=200):
         a, b = rules.route_ends(rid)
         other = b if a == pt else a
         # the free side nearest the road's own direction
-        ox, oy = p.nodes[other]["x"] - p.nodes[pt]["x"], p.nodes[other]["y"] - p.nodes[pt]["y"]
+        if world:
+            ox, oy = (pos[other][0] - pos[pt][0]) / ts, (pos[other][2] - pos[pt][2]) / ts
+            px, py = pos[pt][0] / ts, pos[pt][2] / ts
+        else:
+            ox, oy = p.nodes[other]["x"] - p.nodes[pt]["x"], p.nodes[other]["y"] - p.nodes[pt]["y"]
+            px, py = p.nodes[pt]["x"], p.nodes[pt]["y"]
         d = max(free, key=lambda k: vec[k][0] * ox + vec[k][1] * oy)
-        kx = p.nodes[pt]["x"] + vec[d][0] * step + ox * 0.15
-        ky = p.nodes[pt]["y"] + vec[d][1] * step + oy * 0.15
+        kx = px + vec[d][0] * step + ox * 0.15
+        ky = py + vec[d][1] * step + oy * 0.15
         if rules.heading(pos[pt], (kx * ts, 0, ky * ts)) != d:   # keep the bend's own heading on the free side
-            kx, ky = p.nodes[pt]["x"] + vec[d][0] * step, p.nodes[pt]["y"] + vec[d][1] * step
+            kx, ky = px + vec[d][0] * step, py + vec[d][1] * step
         r = next(x for x in p.routes if x["id"] == rid)
-        k = p.add_node("bend", kx, ky)
+        if world:                                         # the bend stands where it is meant to in the game
+            k = p.add_node("bend", kx, ky - p.shift_at(kx, ky))
+            p.nodes[k]["pos"] = [kx * ts, pos[pt][1] + (pos[other][1] - pos[pt][1]) * 0.15, ky * ts]
+        else:
+            k = p.add_node("bend", kx, ky)
         p.routes = [x for x in p.routes if x["id"] != rid]
         extra = {x: r[x] for x in ("kp", "hidden") if x in r}
         made = [p.add_route(pt, k, r["type"]), p.add_route(k, other, r["type"])] if a == pt else             [p.add_route(other, k, r["type"]), p.add_route(k, pt, r["type"])]

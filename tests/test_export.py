@@ -80,6 +80,12 @@ check("every W1 map-enemy flag is on a point (start-point search 0x6021F6E0)", s
 # balloon1, W1's map Yoshi sat on the player's point and the "Yoshi joins" event (116) waited forever at step 324.
 check("W1's map Yoshi has its spot (balloon1), out of reach", "balloon1" in flags and
       all(w.position(r[1])[1] < -500 for r in w.point_rows if "balloon1" in rules.split(r[2])), flags)
+# Regression: all ten Newer worlds crashed at main+0x183054: W3's water spouts (0x601DA98C) read a null point when no
+# point carries KanketsusenA/B/D/E.
+w3_nodes, _ = linked.game_nodes("W3")
+w3_flags = {f for n in w3_nodes.values() for f in rules.split(n["row"][2])}
+check("a W3 map gets hidden points for its four water spouts (0x601DA98C)", set(rules.SCENERY_FLAGS["W3"]) <= w3_flags and
+      all(n.get("hidden") for n in w3_nodes.values() if set(rules.split(n["row"][2])) & set(rules.SCENERY_FLAGS["W3"])), w3_flags)
 check("connectW2 moves with the walk, so World 2 still lines up with its far end",
       "connectW2" in w.bones and all(abs(a - (b + c)) < 1e-2 for a, b, c in zip(w.position("connectW2"), tw.position("connectW2"), shift)))
 # Regression: the second in-game test loaded but the player could not move: the game builds its paths from bones named

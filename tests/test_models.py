@@ -469,11 +469,11 @@ if port is not None and romfs_root is not None:
             bytes(ew.bfres_bytes)) else TMP / "port_check.bfres", TMP / "port_check.json")
         pm = json.loads((TMP / "port_check.json").read_text())["models"][g.name]
         check("port export: paths are route materials the game hides until they open (mt<route><a-h>, the route "
-              "shader, MaskOpaque on the Wii's mask uvs in _u2, texmtx0 at the Wii's hidden offset: RW101W102 -2.9)",
+              "shader, our reveal mask (MaskOpaque's ramp from 0, F0344) on the Wii's mask uvs in _u2, texmtx0 at the Wii's hidden offset: RW101W102 -2.9)",
               {"mtRW101W102a", "mtRW103W1S0a", "mtRW103W1S0b", "mtRFb00Fb01a"} <= rmats
               and "_u2" in g.vertex_buffers[rshape.vertex_buffer_index].attributes
               and pm["mtRW101W102a"]["shading_model"] == "nw4f_cs_route_shader"
-              and "MaskOpaque" in pm["mtRW101W102a"]["textures"]
+              and "kdx_revealmask" in pm["mtRW101W102a"]["textures"]
               and abs(pm["mtRW101W102a"]["params"]["texmtx0"]["value"]["translate"][1] + 2.9) < 1e-4, sorted(rmats))
         nml = pm["mtRW101W102a"]["textures"][pm["mtRW101W102a"]["samplers"].index("_n0")]
         px = np.asarray(T.read_bntx(ew.model.external_bytes("textures.bntx"))[nml].rgba()).reshape(-1, 4)[0]
@@ -577,39 +577,51 @@ else:
     dlg.reject()
     if romfs_root is not None:
         from kdx import world as W
-        from kdx.worldmodels import WorldModelsDialog
+        from kdx.worldmodels import WorldModelsPanel
         nw = W.World(romfs.model_dir(romfs_root) / "CS_W1.Nin_NX_NVN.szs")
-        wd = WorldModelsDialog(nw, mk)
-        wd.setAttribute(QtCore.Qt.WA_DontShowOnScreen); wd.show()
+        wd = WorldModelsPanel()
+        wd.setAttribute(QtCore.Qt.WA_DontShowOnScreen); wd.resize(1400, 860); wd.show()
+        wd.set_world(nw); wd._load()
         for _ in range(5):
             app.processEvents()
-        check("world model editor: every shape is its own item, pickable (World 1: 426 in 7 models)",
+        check("world models tab: every shape is its own item, pickable (World 1: 426 in 7 models)",
               len(wd.view.items) == 426 and wd.tree.topLevelItemCount() == 7 and all(it.pickable for it in wd.view.items),
               len(wd.view.items))
         top = wd.tree.topLevelItem(0)
         first = top.child(0)
-        first.setCheckState(0, QtCore.Qt.Unchecked)
         fkey = ("shape",) + tuple(first.data(0, QtCore.Qt.UserRole))
-        check("world model editor: unticking a shape takes it out (stored as an edit, gone from the view)",
-              [list(first.data(0, QtCore.Qt.UserRole))] == wd.edits["remove"] and wd.view.item(fkey) is None
-              and len(wd.view.items) == 425, wd.edits["remove"])
+        first.setCheckState(0, QtCore.Qt.Unchecked)
+        for _ in range(3):
+            app.processEvents()
+        check("world models tab: unticking a shape takes it out (one undo step, gone from the view)",
+              [list(fkey[1:])] == nw.model_edits["remove"] and wd.view.item(fkey) is None
+              and len(wd.view.items) == 425 and wd.undo.count() == 1, nw.model_edits["remove"])
+        wd.undo.undo()
+        check("world models tab: undo brings the shape back", nw.model_edits["remove"] == [] and len(wd.view.items) == 426)
+        wd.view.set_mode("select")
+        check("world models tab: Select mode shows no gizmo (a click only selects)",
+              wd.view._gizmo_item() is None and wd.mode_buttons["select"].isChecked())
         pipe = ("shape", "CS_W1_World", "dokan6__mtDokanRed")
         wd.view.selected = pipe
         wd._picked(pipe)
-        check("world model editor: clicking a shape selects it (its row and the shape panel)",
-              wd.shape_label.text().startswith("dokan6__mtDokanRed") and wd.shape_fields["position"][0].isEnabled()
-              and tuple(wd.tree.currentItem().data(0, QtCore.Qt.UserRole)) == pipe[1:], wd.shape_label.text())
+        check("world models tab: clicking a shape selects it (its row and the Selected box)",
+              "dokan6__mtDokanRed" in wd.sel_label.text() and wd.fields["position"][0].isEnabled()
+              and wd.shape_row.isVisibleTo(wd) and tuple(wd.tree.currentItem().data(0, QtCore.Qt.UserRole)) == pipe[1:],
+              wd.sel_label.text())
+        wd.view.set_mode("move")
+        check("world models tab: Move mode shows the gizmo on the selection", wd.view._gizmo_item() is not None)
         m0 = wd._shape_matrix(*pipe[1:])
         m1 = m0.copy(); m1[0, 3] += 120.0; m1[:3, :3] *= 1.5
-        wd._object_dragged(pipe, m1)
+        wd._dragged(pipe, m1)
         e = wd.edits["shapes"].get(worldedit.shape_key(*pipe[1:]), {})
         mv = worldedit.world_move(e)
         check("world model editor: dragging a game shape moves, turns or scales it about its centre (stored as an edit)",
               mv is not None and abs(mv[0, 3] - (120.0 - 0.5 * m0[0, 3])) < 1e-6 and abs(mv[0, 0] - 1.5) < 1e-9
-              and abs(wd.shape_fields["position"][0].value() - (m0[0, 3] + 120.0)) < 0.06, mv)
+              and abs(wd.fields["position"][0].value() - (m0[0, 3] + 120.0)) < 0.06, mv)
         png = TMP / "red.png"
         img = QtGui.QImage(32, 32, QtGui.QImage.Format_ARGB32); img.fill(0xffff0000); img.save(str(png))
         wd._retexture_shape(str(png))
+        e = nw.model_edits["shapes"].get(worldedit.shape_key(*pipe[1:]), {})
         check("world model editor: a shape can get its own texture (only that shape changes)",
               e.get("texture") == str(png.resolve()) and wd.view.item(pipe).model.parts[0].texture == str(png.resolve()))
         ok, _msg = export2d.engine_status()
@@ -626,8 +638,84 @@ else:
                   and mo.materials[sh.material_index].name.startswith("mtDokanRed_kdx")
                   and mo.materials[sh.material_index].albedo.startswith("kdxshp_"), float(np.abs(a - want).max()))
         wd._reset_shape()
-        check("world model editor: Reset puts the shape back", worldedit.shape_key(*pipe[1:]) not in wd.edits["shapes"])
-        wd.reject()
+        check("world model editor: Reset puts the shape back", worldedit.shape_key(*pipe[1:]) not in nw.model_edits["shapes"])
+        n = wd.undo.count()
+        wd.undo.undo()
+        check("world models tab: every action is an undo step (undo of Reset brings the move back)",
+              worldedit.shape_key(*pipe[1:]) in nw.model_edits["shapes"] and wd.undo.count() == n, wd.undo.count())
+        wd.undo.redo()
+        # ---- replacing a shape: the regression for "replacing saves on CS_W1, not CS_W1_World" -----------------------
+        from kdx.worldmodels import check_model_file, sane_scale
+        pdae = TMP / "pipe_export" / "pipe.dae"
+        worldedit.export_dae(nw, [pipe[1]], pdae, shapes={pipe[1:]})
+        wd.view.selected = pipe
+        wd._replace_shape(str(pdae))
+        rep = nw.model_edits["add"][-1]
+        check("replace: the shape is taken out and the model goes into the replaced shape's model (CS_W1_World)",
+              rep["model"] == "CS_W1_World" and rep["replaces"] == list(pipe[1:]) and list(pipe[1:]) in nw.model_edits["remove"]
+              and worldedit.target_model(nw, rep) == "CS_W1_World" and wd.view.selected == ("object", len(nw.model_edits["add"]) - 1),
+              rep)
+        syn = next(s for m, s, _t, _p in wd.shapes if m == "CS_W1_Synchro")
+        wd.view.selected = ("shape", "CS_W1_Synchro", syn)
+        wd._replace_shape(str(pdae))
+        check("replace: a shape of another model (CS_W1_Synchro) is replaced inside that model",
+              worldedit.target_model(nw, nw.model_edits["add"][-1]) == "CS_W1_Synchro")
+        if ok:
+            out = worldedit.apply(nw.bfres_bytes, {"remove": nw.model_edits["remove"], "textures": {}, "shapes": {},
+                                                   "add": nw.model_edits["add"]}, nw)
+            back = {m.name: m for m in bfres.BfresFile.parse(out).models}
+            added = {n: [s.name for s in m.shapes if s.name.startswith("kdxadd")] for n, m in back.items()}
+            check("replace (export, read back): the new parts are in CS_W1_World and CS_W1_Synchro, none in CS_W1",
+                  added["CS_W1_World"] and added["CS_W1_Synchro"] and not added["CS_W1"]
+                  and pipe[2] not in [s.name for s in back["CS_W1_World"].shapes], added)
+            src = next(m for m in nw.model.models if m.name == pipe[1])
+            V0 = np.asarray(bfres.build_mesh(src, {pipe[2]}).vertices)
+            V1 = np.asarray(bfres.build_mesh(back["CS_W1_World"], set(added["CS_W1_World"])).vertices)
+            err = float(max(np.abs(V0.min(0) - V1.min(0)).max(), np.abs(V0.max(0) - V1.max(0)).max()))
+            check("replace (export, read back): the new model stands exactly where the old shape stood, whatever the "
+                  "file's own origin (was twice the offset away)", err < 0.05, err)
+        n = wd.undo.count()
+        wd.undo.undo(); wd.undo.undo()
+        check("replace: undo takes the replacements out and brings both shapes back",
+              not nw.model_edits["add"] and list(pipe[1:]) not in nw.model_edits["remove"], nw.model_edits)
+        wd.undo.redo()
+        row = len(nw.model_edits["add"]) - 1
+        wd.view.selected = ("object", row)
+        wd._remove_object()
+        check("replace: removing the replacement brings the replaced shape back",
+              not nw.model_edits["add"] and list(pipe[1:]) not in nw.model_edits["remove"], nw.model_edits)
+        wd.undo.undo()
+        # ---- robust importing --------------------------------------------------------------------------------------
+        (TMP / "notamodel.txt").write_text("hello")
+        (TMP / "broken.dae").write_text("<COLLADA><oops")
+        bad = {p: check_model_file(p)[1] for p in (TMP / "missing.dae", TMP / "notamodel.txt", TMP / "broken.dae")}
+        check("import: missing, unsupported and broken files give a clear sentence, not an exception",
+              all(bad.values()) and "not found" in bad[TMP / "missing.dae"] and "not 3D models" in bad[TMP / "notamodel.txt"]
+              and "could not be read" in bad[TMP / "broken.dae"], bad)
+        check("import: sane scale - a 1-unit model is scaled up, a 4000-unit one is left alone, a replacement takes "
+              "the replaced shape's size only when far off",
+              sane_scale(1.0)[0] == 100 and sane_scale(4000)[0] == 1 and sane_scale(10, 200)[0] == 20
+              and sane_scale(150, 200)[0] == 1)
+        n_add = len(nw.model_edits["add"])
+        wd._add_object(str(TMP / "dae" / "box.dae"))
+        box = nw.model_edits["add"][-1]
+        check("add: a model goes into the ground model, its foot (bottom centre) on the ground where the view looks",
+              len(nw.model_edits["add"]) == n_add + 1 and worldedit.target_model(nw, box) == "CS_W1_World"
+              and box.get("origin") is not None and wd.view.item(("object", n_add)) is not None, box)
+        gone = dict(box, name="gone", path=str(TMP / "gone.dae"))
+        wd._change("test", lambda e: e["add"].append(gone))
+        check("add: an object whose file went missing is listed in red and named under the list, not silently dropped",
+              wd.problems.isVisibleTo(wd) and "gone" in wd.problems.text() and wd.obj_list.item(n_add + 1).text().startswith("⚠"),
+              wd.problems.text())
+        if ok:
+            try:
+                worldedit.apply(nw.bfres_bytes, nw.model_edits, nw)
+                msg = ""
+            except export2d.ExportError as e:
+                msg = str(e)
+            check("export: a missing object file stops the export with its name and what to do", "gone" in msg and
+                  "missing" in msg, msg)
+        wd.undo.undo()
 
 # ---- 0.9.7: FBX export, the gizmo, the world size meter, the theme ----------------------------------------------------
 from kdx import export2d, fbxwrite, theme
@@ -964,6 +1052,53 @@ if romfs_root and (romfs_root / "Model" / "CS_W1.Nin_NX_NVN.szs").exists():
         check("presets: rise starts 150 under the ground and ends in place; drop starts hidden above; grow scales y",
               rk["translate"][0][2] == -150 and abs(rk["translate"][-1][2]) < 1e-9 and
               EV.preset_keys("drop", 60, 100)["scale"][0][1] == 0.0 and EV.preset_keys("grow")["scale"][0][2] == 0.0)
+
+# ---- glTF / GLB, model archives, Blender ---------------------------------------------------------------------------
+from kdx import modelimport as MI
+import zipfile as _zip
+_gd = Path(tempfile.mkdtemp())
+_img = QtGui.QImage(4, 4, QtGui.QImage.Format_RGBA8888); _img.fill(QtGui.QColor(255, 0, 0, 128))
+_buf = QtCore.QBuffer(); _buf.open(QtCore.QIODevice.WriteOnly); _img.save(_buf, "PNG"); _png = bytes(_buf.data())
+_pos = struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)                          # one triangle, Y up
+_uv = struct.pack("<6f", 0, 0, 1, 0, 0, 1)
+_bin = _pos + _uv + _png + b"\0" * (-len(_png) % 4)
+_js = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+       "nodes": [{"children": [1], "scale": [2, 2, 2]}, {"mesh": 0, "translation": [10, 0, 0]}],
+       "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+       "materials": [{"name": "Lava", "alphaMode": "BLEND", "doubleSided": True,
+                      "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+       "textures": [{"source": 0}], "images": [{"bufferView": 2, "mimeType": "image/png"}],
+       "buffers": [{"byteLength": len(_bin)}],
+       "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 24},
+                       {"buffer": 0, "byteOffset": 60, "byteLength": len(_png)}],
+       "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                     {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}]}
+_j = json.dumps(_js).encode(); _j += b" " * (-len(_j) % 4)
+_glb = struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(_j) + 8 + len(_bin)) + struct.pack("<II", len(_j), 0x4E4F534A) + _j \
+    + struct.pack("<II", len(_bin), 0x004E4942) + _bin
+(_gd / "tri.glb").write_bytes(_glb)
+_m = model3d.load(_gd / "tri.glb")
+_q = _m.parts[0]
+check("glTF: a .glb loads with its node transforms baked in (parent scale x2, child moved 10)",
+      np.allclose(sorted(_q.positions[:, 0]), [20, 20, 22]) and np.allclose(_q.positions[:, 1].max(), 2), _q.positions)
+check("...its material: embedded texture written out, alpha BLEND -> translucent, double sided",
+      _q.material == "Lava" and _q.texture and Path(_q.texture).is_file() and _q.mode == "translucent" and _q.double_sided,
+      (_q.material, _q.texture, _q.mode))
+with _zip.ZipFile(_gd / "pack.zip", "w") as _zf:
+    _zf.write(_gd / "tri.glb", "models/source/tri.glb")
+    _zf.writestr("readme.txt", "hello")
+check("a .zip model archive: the model inside is found and loaded", model3d.load(_gd / "pack.zip").parts[0].triangle_count == 1)
+_js["extensionsRequired"] = ["KHR_draco_mesh_compression"]
+(_gd / "draco.gltf").write_text(json.dumps(_js), encoding="utf-8")
+check("...a Draco-compressed glTF is recognised (it goes to Blender, or the message asks for Blender)",
+      MI._Gltf(_gd / "draco.gltf").unsupported() == ["KHR_draco_mesh_compression"])
+_vol = Path(os.environ.get("KDX_VOLCANO", str(Path.home() / "Downloads/cartoon-volcano-3d-model (1)/source/volcano.glb")))
+if _vol.is_file():
+    _vm = model3d.load(_vol)
+    check("a Sketchfab download (volcano.glb): one masked, textured part, Y up", len(_vm.parts) == 1 and
+          _vm.parts[0].mode == "mask" and _vm.parts[0].texture and _vm.parts[0].triangle_count > 1000)
+if MI.find_blender() and os.environ.get("KDX_TEST_BLENDER"):
+    check("Blender converts formats Koopatlas DX does not read itself", MI.load_with_blender(_gd / "tri.glb").parts[0].triangle_count == 1)
 
 passed = sum(ok for _, ok in results)
 print("\n%d/%d passed" % (passed, len(results)))

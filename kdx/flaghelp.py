@@ -84,7 +84,7 @@ _F = [
     FlagInfo("W4Circle", "W4 Cooligan circle", "Map enemies", "The loop World 4's Cooligan and acorn item skate "
              "around."),
     *[FlagInfo("W5bEnemy%d" % k, "W5b enemy %d" % k, "Map enemies", "A Boo in World 5's haunted half starts here.",
-               "code" if k <= 3 else "vanilla", ("W5b",), "Required in W5b (crash without it)." if k <= 3 else "")
+               "code", ("W5b",), "Required in W5b (crash without it; which one a Boo uses depends on the save).")
       for k in range(1, 8)],
     *[FlagInfo("Chorobon" + c, "W7 Fuzzy %s" % c, "Map enemies", "A World 7 Fuzzy starts here.", "code", ("W7",),
                "Required in W7 (crash without it).") for c in "ABC"],
@@ -107,7 +107,8 @@ _F = [
     FlagInfo("noUI", "Hide menu buttons", "Events and scenery", "On W4's Cooligan loop and W5b's Boo points. The Wii U "
              "wiki says it hides Menu, Map View and Items; not checked on Deluxe.", "wiki"),
     *[FlagInfo("Kanketsusen" + c, "W3 water spout %s" % c, "Events and scenery", "A World 3 water spout that turns "
-               "on and off; while it blocks the way Mario can't walk on (RouteMgr::checkMovable).", "code", ("W3",))
+               "on and off; while it blocks the way Mario can't walk on (RouteMgr::checkMovable).", "code", ("W3",),
+               "Required in W3 (crash without it; 0x601DA98C).")
       for c in "ABDE"],
     *[FlagInfo("Rainbow" + c, "W7 rainbow %s" % c, "Events and scenery", "Part of a World 7 rainbow bridge that "
                "appears in its cutscene.", "vanilla", ("W7",)) for c in "ABCD"],

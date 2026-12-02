@@ -36,6 +36,19 @@ def empty():
     return copy.deepcopy(EMPTY)
 
 
+def removed_keys(edits):
+    """[(model, shape)] taken out: the remove list, plus every shape an added object replaces. A replacement always
+    takes its shape out, whatever became of the remove list: test mod 14's volcano stayed under its replacement in
+    the editor and in game while the remove list had lost it (2026-12-02). Removing the object brings the shape back."""
+    edits = edits or {}
+    out = [tuple(x) for x in edits.get("remove", [])]
+    for o in edits.get("add", []):
+        rep = o.get("replaces")
+        if rep and tuple(rep) not in out:
+            out.append(tuple(rep))
+    return out
+
+
 def has_edits(edits):
     return bool(edits and (edits.get("remove") or edits.get("textures") or edits.get("add")
                            or any(shape_edit_active(e) for e in (edits.get("shapes") or {}).values())))
@@ -93,6 +106,72 @@ def local_moves(world, model_name, shape_name, move):
 
 def terrain_model_name(world):
     return next((m.name for m in world.model.models if m.name.endswith("_World")), world.model.models[0].name)
+
+
+# The vertex layout the model writer copies for added parts (Program.cs Needed): a model takes parts only if one of its
+# shapes has exactly these attributes.
+PART_LAYOUT = {"_p0", "_n0", "_c0", "_u0", "_u1"}
+
+
+def can_take_parts(world, model_name):
+    model = next((m for m in world.model.models if m.name == model_name), None)
+    if model is None:
+        return False
+    return any(0 <= s.vertex_buffer_index < len(model.vertex_buffers)
+               and set(model.vertex_buffers[s.vertex_buffer_index].attributes) == PART_LAYOUT for s in model.shapes)
+
+
+def target_model(world, ref):
+    """The model an added object goes into: its "model" (the model of the shape it replaces) when that model can take
+    parts, else the world's ground model (CS_W<n>_World)."""
+    want = ref.get("model")
+    if want and can_take_parts(world, want):
+        return want
+    return terrain_model_name(world)
+
+
+def object_problem(ref):
+    """Why an added object cannot be loaded (a sentence), or None."""
+    from .objmodel import ObjError
+    p = Path(ref.get("path", ""))
+    if not ref.get("path") or not p.is_file():
+        return "the file %s is missing" % (p if ref.get("path") else "(none)")
+    try:
+        m = modelref.load_raw(p, ref.get("z_up", False))
+    except (ObjError, OSError, ValueError, model3d.ModelError) as e:
+        return "%s cannot be read: %s" % (p.name, e)
+    if not any(len(q.positions) for q in m.parts):
+        return "%s has no triangles" % p.name
+    return None
+
+
+def missing_textures(ref):
+    """Texture files an added object's model asks for that are not on disk (they export as plain colour)."""
+    try:
+        m = modelref.apply_edits(modelref.load_raw(ref["path"], ref.get("z_up", False)), ref)
+    except Exception:
+        return []
+    return sorted({str(q.texture) for q in m.parts if q.texture and not Path(str(q.texture)).is_file()})
+
+
+def used_names(world):
+    """Every shape, material and texture name in the world's BFRES (what new names must not clash with)."""
+    names = set(world_textures(world))
+    for m in world.model.models:
+        names |= {s.name for s in m.shapes} | {x.name for x in m.materials}
+    return names
+
+
+def free_prefix(names, base):
+    """base, or base2, base3...: a prefix none of the names starts with (as a name prefix "<p>_" or material "mt<P>").
+    A world exported with added objects and opened again already has kdxadd_* names."""
+    k = 1
+    while True:
+        p = base if k == 1 else "%s%d" % (base, k)
+        mt = "mt" + p.capitalize()
+        if not any(n.startswith(p + "_") or (n.startswith(mt) and n[len(mt):len(mt) + 1].isdigit()) for n in names):
+            return p
+        k += 1
 
 
 # ------------------------------------------------------------------------------------------------- display / export
@@ -190,11 +269,18 @@ def apply(bfres_bytes, edits, world, max_texture=2048, keep_temp=False, info=Non
     ok, msg = export2d.engine_status()
     if not ok:
         raise export2d.ExportError(msg)
+    for ref in edits.get("add", []):
+        why = object_problem(ref)
+        if why:
+            raise export2d.ExportError("The added object “%s” cannot be exported: %s. Point it at the file again "
+                                       "(World models tab > Added > Replace file…) or remove it." % (ref.get("name", "object"), why))
+    names = used_names(world)
+    shp = free_prefix(names, "kdxshp")
     tmp = Path(tempfile.mkdtemp(prefix="kdx_worldedit_"))
     try:
         (tmp / "in.bfres").write_bytes(bytes(bfres_bytes))
         spec = {"input": str(tmp / "in.bfres"), "output": str(tmp / "out.bfres"),
-                "remove_shapes": [{"model": m, "shape": s} for m, s in edits.get("remove", [])],
+                "remove_shapes": [{"model": m, "shape": s} for m, s in removed_keys(edits)],
                 "replace_textures": [], "textures": [], "add": None}
         for i, (name, png) in enumerate(sorted(edits.get("textures", {}).items())):
             img = QtGui.QImage(png)
@@ -209,7 +295,7 @@ def apply(bfres_bytes, edits, world, max_texture=2048, keep_temp=False, info=Non
             else:
                 f.write_bytes(encode_bc1(px))
                 spec["replace_textures"].append({"name": name, "width": tw, "height": th, "bc1": str(f)})
-        removed = {tuple(x) for x in edits.get("remove", [])}
+        removed = set(removed_keys(edits))
         albedo = {(mo.name, sh.name): mo.materials[sh.material_index].albedo for mo in world.model.models
                   for sh in mo.shapes if sh.material_index < len(mo.materials)}
         spec["shape_edits"] = []
@@ -225,7 +311,7 @@ def apply(bfres_bytes, edits, world, max_texture=2048, keep_temp=False, info=Non
                 rgba, tw, th = export2d.image_rgba(e["texture"], max_texture, (1, 1, 1))
                 px = np.frombuffer(rgba, np.uint8).reshape(th, tw, 4)
                 f = tmp / ("shp%02d" % i)
-                tex = {"name": "kdxshp_%02d" % i, "width": tw, "height": th}
+                tex = {"name": "%s_%02d" % (shp, i), "width": tw, "height": th}
                 if px[..., 3].min() < 250:
                     f.write_bytes(rgba); tex["rgba"] = str(f)
                 else:
@@ -233,38 +319,118 @@ def apply(bfres_bytes, edits, world, max_texture=2048, keep_temp=False, info=Non
                 spec["textures"].append(tex)
                 item["texture"], item["replace"] = tex["name"], albedo.get((mname, sname))
             spec["shape_edits"].append(item)
-        adds = edits.get("add", [])
-        if adds:
-            parts = []
-            base = None
-            for ref in adds:
-                m = modelref.build(ref, base)
-                for p in m.parts:
-                    q = p.copy()
-                    q.material = "%s/%s" % (ref.get("name", "object"), p.material)
-                    parts.append(q)
-            animated = {o for m in getattr(world, "route_makes", []) for o in m.get("objects", [])}
-            mtex, mparts = export2d.model_parts(ObjModel(parts), tmp, max_texture, prefix="kdxadd", separate=animated)
-            if info is not None:
-                info["object_shapes"] = {}
-                for p in mparts:
-                    if p.get("object"):
-                        info["object_shapes"].setdefault(p.pop("object"), []).append(p["name"])
-            helpers = {"specular": "kdxadd_black", "bake0": "kdxadd_bake0", "bake1": "kdxadd_bake1"}
-            for p in mparts:
-                p["textures"] = dict(p["textures"], **helpers)
-            (tmp / "black.rgba").write_bytes(b"\x00\x00\x00\xff" * 256)
-            (tmp / "bake0.rgba").write_bytes(export2d.BAKE0)
-            spec["textures"] += mtex + [
-                {"name": "kdxadd_black", "width": 16, "height": 16, "rgba": str(tmp / "black.rgba")},
-                {"name": "kdxadd_bake0", "width": 16, "height": 16, "rgba": str(tmp / "bake0.rgba")},
-                {"name": "kdxadd_bake1", "width": 16, "height": 16, "neutral_light": export2d.NEUTRAL_LIGHT}]
-            spec["add"] = {"model": terrain_model_name(world), "parts": mparts}
-        (tmp / "spec.json").write_text(json.dumps(spec, indent=1), encoding="utf-8")
-        export2d.run_engine("edit", tmp / "spec.json")
-        out = (tmp / "out.bfres").read_bytes()
-        bfres.BfresFile.parse(out)                                # our own reader must read what the engine wrote
-        return out
+        # Added objects, grouped by the model they go into: the ground model, or the model of the shape a replacement
+        # replaces. The writer adds parts to one model per run, so each further model is one more run on the result.
+        groups = {}
+        terrain = terrain_model_name(world)
+        for ref in edits.get("add", []):
+            groups.setdefault(target_model(world, ref), []).append(ref)
+        order = sorted(groups, key=lambda m: (m != terrain, m))
+        runs = []
+        for k, target in enumerate(order):
+            prefix = free_prefix(names, "kdxadd")
+            names |= {prefix + "_", "mt%s0" % prefix.capitalize()}            # taken for the next group
+            sub = tmp / ("add%d" % k)
+            sub.mkdir()
+            runs.append((target, _add_spec(world, groups[target], target, sub, prefix, max_texture,
+                                           info if target == terrain else None)))
+        data = bytes(bfres_bytes)
+        first = True
+        for target, (textures, add) in runs or [(None, ([], None))]:
+            s = spec if first else {"input": "", "output": "", "remove_shapes": [], "replace_textures": [],
+                                    "textures": [], "shape_edits": [], "add": None}
+            s = dict(s, input=str(tmp / "in.bfres"), output=str(tmp / "out.bfres"))
+            s["textures"] = list(s["textures"]) + textures
+            s["add"] = add
+            (tmp / "in.bfres").write_bytes(data)
+            (tmp / "spec.json").write_text(json.dumps(s, indent=1), encoding="utf-8")
+            export2d.run_engine("edit", tmp / "spec.json")
+            data = (tmp / "out.bfres").read_bytes()
+            first = False
+        bfres.BfresFile.parse(data)                               # our own reader must read what the engine wrote
+        return data
     finally:
         if not keep_temp:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _add_spec(world, refs, target, tmp, prefix, max_texture, info):
+    """(new textures, the writer's "add" {model, parts}) for added objects going into one model. Parts are written in
+    the space of the model's root bone (identity for the ground models)."""
+    from . import export2d
+    parts = []
+    model = next(m for m in world.model.models if m.name == target)
+    to_model = np.identity(4)
+    if model.bones:
+        bw = np.identity(4)
+        bw[:3, :] = np.asarray(model.bones[0].world, np.float64)[:12].reshape(3, 4)
+        to_model = np.linalg.inv(bw)
+    for ref in refs:
+        m = modelref.build(ref, None)
+        if not np.allclose(to_model, np.identity(4), atol=1e-9):
+            m = m.transformed(to_model)
+        for p in m.parts:
+            q = p.copy()
+            q.material = "%s/%s" % (ref.get("name", "object"), p.material)
+            if q.texture and not Path(str(q.texture)).is_file():   # a texture that is gone: plain colour, not a failure
+                q.texture = None
+            parts.append(q)
+    animated = {o for m in getattr(world, "route_makes", []) for o in m.get("objects", [])} if info is not None else ()
+    mtex, mparts = export2d.model_parts(ObjModel(parts), tmp, max_texture, prefix=prefix, separate=animated)
+    if info is not None:
+        info["object_shapes"] = {}
+    for p in mparts:
+        obj = p.pop("object", None)
+        if obj and info is not None:
+            info["object_shapes"].setdefault(obj, []).append(p["name"])
+    helpers = {"specular": prefix + "_black", "bake0": prefix + "_bake0", "bake1": prefix + "_bake1"}
+    for p in mparts:
+        p["textures"] = dict(p["textures"], **helpers)
+    (tmp / "black.rgba").write_bytes(b"\x00\x00\x00\xff" * 256)
+    (tmp / "bake0.rgba").write_bytes(export2d.BAKE0)
+    mtex = mtex + [
+        {"name": prefix + "_black", "width": 16, "height": 16, "rgba": str(tmp / "black.rgba")},
+        {"name": prefix + "_bake0", "width": 16, "height": 16, "rgba": str(tmp / "bake0.rgba")},
+        {"name": prefix + "_bake1", "width": 16, "height": 16, "neutral_light": export2d.NEUTRAL_LIGHT}]
+    return mtex, {"model": target, "parts": mparts}
+
+
+# ------------------------------------------------------------------------------------------------- live preview
+def preview(world, edits, shapes=None):
+    """What the edits look like, for the 3D view (no model writer needed): (hide {model: {shape names}} - shapes the
+    world's own drawing leaves out; extra {model: [Part in world space]} - those shapes moved / retextured, and the
+    added objects in the model they go into; problems [sentences] - objects that cannot be shown).
+    shapes: world_shapes(world) when the caller has it already."""
+    edits = edits or {}
+    removed = set(removed_keys(edits))
+    shape_edits = {split_key(k): e for k, e in (edits.get("shapes") or {}).items() if shape_edit_active(e)}
+    retex = edits.get("textures") or {}
+    albedo = {(mo.name, s.name): mo.materials[s.material_index].albedo for mo in world.model.models
+              for s in mo.shapes if s.material_index < len(mo.materials)}
+    redraw = set(shape_edits) | {k for k, a in albedo.items() if a in retex}
+    hide, extra, problems = {}, {}, []
+    for key in removed | redraw:
+        hide.setdefault(key[0], set()).add(key[1])
+    if redraw - removed:
+        if shapes is None:
+            shapes = world_shapes(world, {k[0] for k in redraw})
+        for mname, sname, _mat, part in shapes:
+            key = (mname, sname)
+            if key not in redraw or key in removed:
+                continue
+            e = shape_edits.get(key) or {}
+            q = part.copy()
+            tex = e.get("texture") or retex.get(albedo.get(key))
+            if tex:
+                q.texture = tex
+            move = world_move(e)
+            if move is not None:
+                q = ObjModel([q]).transformed(move).parts[0]
+            extra.setdefault(mname, []).append(q)
+    for ref in edits.get("add", []):
+        why = object_problem(ref)
+        if why:
+            problems.append("%s: %s" % (ref.get("name", "object"), why))
+            continue
+        extra.setdefault(target_model(world, ref), []).extend(modelref.build(ref, None).parts)
+    return hide, extra, problems

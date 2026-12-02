@@ -38,7 +38,7 @@ void main(){ gl_Position = mvp*vec4(pos,1.0); vec3 L = normalize(vec3(0.35,0.85,
 ITEM_FS = """#version 330 core
 in vec3 vcol; in vec2 vuv; in float vlight; uniform sampler2D tex; uniform int has_tex; uniform int mode;
 uniform vec4 tint; out vec4 o;
-void main(){ vec4 c = has_tex == 1 ? texture(tex, vuv) : vec4(vcol, 1.0);
+void main(){ vec4 c = has_tex == 1 ? texture(tex, vuv) * vec4(vcol, 1.0) : vec4(vcol, 1.0);
   if(mode == 1 && c.a < 0.5) discard;
   if(mode == 0 || mode == 1) c.a = 1.0;
   if(mode == 2 && c.a < 0.004) discard;
@@ -59,6 +59,9 @@ class GpuItem:
             if not n:
                 continue
             col = np.tile(np.asarray(p.color[:3], np.float32), (n, 1)) if not p.texture else np.ones((n, 3), np.float32)
+            shade = getattr(p, "preview_shade", None)
+            if shade is not None and len(shade) == n:           # baked shadows (kdx.terrainkit)
+                col = col * np.asarray(shade, np.float32)[:, None]
             data.append(np.hstack([p.positions, p.normals, col, p.uvs]).astype(np.float32))
             self.batches.append({"first": first, "count": n, "tex": textures(p.texture), "mode": p.mode,
                                  "double": p.double_sided, "material": p.material,
@@ -128,12 +131,16 @@ class SceneView(QtWidgets.QOpenGLWidget):
     objectEdited = QtCore.pyqtSignal(object, object)  # item key, new 4x4 matrix (on release)
     pointDragged = QtCore.pyqtSignal(str, tuple)     # point id, new world position (on release)
     statusMessage = QtCore.pyqtSignal(str)
-    modeChanged = QtCore.pyqtSignal(str)              # "move" / "turn" / "scale" (W / E / R)
+    modeChanged = QtCore.pyqtSignal(str)              # "select" / "move" / "turn" / "scale" (Q / W / E / R)
     routeMenu = QtCore.pyqtSignal(str, QtCore.QPoint)  # route id, global position (right click on a route)
     spaceChanged = QtCore.pyqtSignal(str)             # "world" / "local" (X)
+    editPointsChanged = QtCore.pyqtSignal(object)     # the edited handles' new [[x, y, z]] (added, moved, removed)
+    editSelected = QtCore.pyqtSignal(int)             # the handle clicked (-1: none)
+    editPointsMoving = QtCore.pyqtSignal(object)      # the handles while one is being dragged (live preview)
+    editCancel = QtCore.pyqtSignal()                  # Esc while editing handles: done
 
     GIZMO_COLOURS = ((0.93, 0.27, 0.27), (0.45, 0.85, 0.3), (0.3, 0.55, 1.0))
-    MODE_KEYS = {QtCore.Qt.Key_W: "move", QtCore.Qt.Key_E: "turn", QtCore.Qt.Key_R: "scale"}
+    MODE_KEYS = {QtCore.Qt.Key_Q: "select", QtCore.Qt.Key_W: "move", QtCore.Qt.Key_E: "turn", QtCore.Qt.Key_R: "scale"}
 
     def __init__(self, parent=None, editable=True):
         super().__init__(parent)
@@ -147,7 +154,8 @@ class SceneView(QtWidgets.QOpenGLWidget):
         self.route_width = 12.0          # world units
         self.area = None                 # (w, d): the map's rectangle, drawn as an outline
         self.selected = None             # item key or ("point", id)
-        self.mode = "move"               # move / turn / scale
+        self.mode = "move"               # move / turn / scale, or select (a click only selects: no gizmo, no drag)
+        self.modes = ("move", "turn", "scale")   # the modes this view offers (add "select" for the Q key)
         self.snap = True                 # moved objects and points stand on the ground
         self.cull = True                 # front faces only, as the game
         self.show_points = True
@@ -167,6 +175,16 @@ class SceneView(QtWidgets.QOpenGLWidget):
         self.snap_steps = {"move": 10.0, "turn": 15.0, "scale": 0.1}
         self.show_gizmo = True
         self._hover_axis = None
+        # Handle editing (the terrain builder): while edit_points is a list, clicks on the ground add a point (Ctrl:
+        # into the nearest segment), handles are dragged over the ground, Delete removes the selected one. edit_lines:
+        # [(points [(x, y, z)], (r, g, b, a))] drawn over everything (the outline curves).
+        self.edit_points = None
+        self.edit_closed = False
+        self.edit_selected = -1
+        self.edit_lines = []
+        self.edit_plane_y = None           # new handles go on this height (under the cursor), or None: on the surface
+        self.edit_axes = (True, True, True)   # the selected handle's move arrows shown (x, y, z)
+        self._edit_hover = None
         self.setMouseTracking(True)
 
     def set_mode(self, mode):
@@ -183,7 +201,7 @@ class SceneView(QtWidgets.QOpenGLWidget):
 
     # ---- the gizmo -----------------------------------------------------------------------------------------------
     def _gizmo_item(self):
-        if not (self.show_gizmo and self.editable) or self.selected is None or \
+        if not (self.show_gizmo and self.editable) or self.mode == "select" or self.selected is None or \
                 (isinstance(self.selected, tuple) and self.selected[:1] == ("point",)):
             return None
         it = self.item(self.selected)
@@ -321,6 +339,10 @@ class SceneView(QtWidgets.QOpenGLWidget):
         if e.type() == QtCore.QEvent.ShortcutOverride and self.editable and not e.modifiers() and \
                 (e.key() in self.MODE_KEYS or e.key() == QtCore.Qt.Key_X):
             e.accept()
+            return True
+        if e.type() == QtCore.QEvent.ShortcutOverride and self.edit_points is not None and \
+                e.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace, QtCore.Qt.Key_Escape):
+            e.accept()                     # Delete removes the selected handle, not the selected object
             return True
         return super().event(e)
 
@@ -555,6 +577,42 @@ class SceneView(QtWidgets.QOpenGLWidget):
                     m[1] += oy * py * vp[3]
                     GL.glUniformMatrix4fv(loc, 1, True, m.astype(np.float32))
                     GL.glDrawArrays(GL.GL_LINES, 0, len(gizmo))
+        if self.edit_lines or self.edit_points:
+            el = []
+            for line, col in self.edit_lines:
+                for a, b in zip(line[:-1], line[1:]):
+                    el += [list(a) + list(col), list(b) + list(col)]
+            if el:
+                from .routeui import thick_lines
+                GL.glEnable(GL.GL_BLEND); GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+                GL.glUseProgram(self.line_prog)
+                self._upload(np.asarray(el, np.float32), (3, 4))
+                thick_lines(self.line_prog, vp, len(el), self.width(), self.height(), px=2)
+                GL.glDisable(GL.GL_BLEND)
+            arrows = self._handle_arrows()
+            if arrows:
+                from .routeui import thick_lines
+                al, tips = [], []
+                for k, a, b in arrows:
+                    col = self.GIZMO_COLOURS[k]
+                    if self._edit_hover == k or (self._drag and self._drag.get("handle_axis") == k):
+                        col = (1.0, 0.95, 0.3)
+                    al += [list(a) + list(col) + [1.0], list(b) + list(col) + [1.0]]
+                    tips.append(list(b) + list(col) + [1.0, 11.0])
+                GL.glUseProgram(self.line_prog)
+                self._upload(np.asarray(al, np.float32), (3, 4))
+                thick_lines(self.line_prog, vp, len(al), self.width(), self.height(), px=3)
+                GL.glUseProgram(self.point_prog)
+                GL.glUniformMatrix4fv(GL.glGetUniformLocation(self.point_prog, "mvp"), 1, True, vp.astype(np.float32))
+                self._upload(np.asarray(tips, np.float32), (3, 4, 1))
+                GL.glDrawArrays(GL.GL_POINTS, 0, len(tips))
+            if self.edit_points:
+                hp = [list(np.add(q, (0, 2, 0))) + ([1.0, 0.3, 0.9] if i == self.edit_selected else [1.0, 0.6, 0.1])
+                      + [1.0, 15.0 if i == self.edit_selected else 11.0] for i, q in enumerate(self.edit_points)]
+                GL.glUseProgram(self.point_prog)
+                GL.glUniformMatrix4fv(GL.glGetUniformLocation(self.point_prog, "mvp"), 1, True, vp.astype(np.float32))
+                self._upload(np.asarray(hp, np.float32), (3, 4, 1))
+                GL.glDrawArrays(GL.GL_POINTS, 0, len(hp))
         if self.show_points and self.points:
             pts = []
             for pid, (pos, kind) in self.points.items():
@@ -694,6 +752,9 @@ class SceneView(QtWidgets.QOpenGLWidget):
         if e.button() != QtCore.Qt.LeftButton:
             return
         x, y = e.x(), e.y()
+        if self.edit_points is not None:
+            self._edit_press(e)
+            return
         axis = self._pick_gizmo(x, y)
         if axis is not None and not (self.mode == "move" and axis == 3):   # a gizmo handle: along that axis only
             it = self._gizmo_item()
@@ -721,7 +782,8 @@ class SceneView(QtWidgets.QOpenGLWidget):
         self.picked.emit(key)
         # select_first: the first click only selects (the world model editor: every game shape is pickable, and a
         # click on the grass must not drag the ground away)
-        if key is not None and self.editable and (not self.select_first or key == was or key[:1] == ("point",)):
+        if key is not None and self.editable and self.mode != "select" and \
+                (not self.select_first or key == was or key[:1] == ("point",)):
             if key[:1] == ("point",):
                 self._drag = {"key": key, "start": e.pos(), "moved": False}
             else:
@@ -736,8 +798,96 @@ class SceneView(QtWidgets.QOpenGLWidget):
     def _ground_locked(self):
         return getattr(self, "lock_ground", False)
 
+    # ---- handle editing (terrain builder) ---------------------------------------------------------------------------
+    def pick_handle(self, x, y, radius=10.0):
+        best, bd = -1, radius * radius
+        for i, q in enumerate(self.edit_points or []):
+            s = self.project(np.add(q, (0, 2, 0)))
+            if s is not None and (s[0] - x) ** 2 + (s[1] - y) ** 2 < bd:
+                best, bd = i, (s[0] - x) ** 2 + (s[1] - y) ** 2
+        return best
+
+    def surface_hit(self, x, y, plane_y=0.0):
+        """Where the ray under the pixel first meets any item (or the plane at plane_y)."""
+        _key, dist = self.pick_item(x, y)
+        o, d = self.ray(x, y)
+        return tuple(o + d * dist) if dist is not None else self.plane_hit(o, d, plane_y)
+
+    def _handle_arrows(self):
+        """[(axis, start, end)] of the selected handle's move arrows (about 70 pixels long whatever the zoom)."""
+        if self.edit_points is None or not 0 <= self.edit_selected < len(self.edit_points):
+            return []
+        q = np.add(self.edit_points[self.edit_selected], (0, 2, 0)).astype(np.float64)
+        L = 0.11 * float(np.linalg.norm(self.matrices()[2] - q))
+        return [(k, q, q + np.eye(3)[k] * L) for k in range(3) if self.edit_axes[k]]
+
+    def _pick_arrow(self, x, y):
+        for k, a, b in self._handle_arrows():
+            sa, sb = self.project(a), self.project(b)
+            if sa is None or sb is None or math.hypot(x - sa[0], y - sa[1]) < 9:
+                continue
+            if _seg_dist(x, y, sa, sb) < 8:
+                return k
+        return None
+
+    def _edit_press(self, e):
+        x, y = e.x(), e.y()
+        k = self._pick_arrow(x, y)
+        if k is not None:                                  # an arrow: along that axis only
+            i = self.edit_selected
+            q0 = np.asarray(self.edit_points[i], np.float64)
+            ro, rd = self.ray(x, y)
+            self._drag = {"key": ("handle", i), "start": e.pos(), "moved": False, "handle_axis": k, "q0": q0,
+                          "t0": _line_param(ro, rd, q0 + (0, 2, 0), np.eye(3)[k])}
+            self.update()
+            return
+        i = self.pick_handle(x, y)
+        if i < 0:
+            if self.edit_plane_y is not None:
+                hit = self.plane_hit(*self.ray(x, y), float(self.edit_plane_y))
+            else:
+                hit = self.surface_hit(x, y)
+            if hit is None:
+                return
+            pts = list(self.edit_points)
+            k = len(pts)
+            if e.modifiers() & QtCore.Qt.ControlModifier and len(pts) >= 2:    # into the nearest segment
+                h2 = np.asarray(hit, float)[[0, 2]]
+                ends = pts[1:] + (pts[:1] if self.edit_closed else [])
+                best = None
+                for j, (a, b) in enumerate(zip(pts, ends)):
+                    a2, b2 = np.asarray(a, float)[[0, 2]], np.asarray(b, float)[[0, 2]]
+                    d = b2 - a2
+                    t = np.clip(np.dot(h2 - a2, d) / max(np.dot(d, d), 1e-9), 0, 1)
+                    dist = float(np.linalg.norm(a2 + d * t - h2))
+                    if best is None or dist < best[0]:
+                        best = (dist, j + 1)
+                k = best[1]
+            pts.insert(k, list(hit))
+            self.edit_points, i = pts, k
+            self.editPointsChanged.emit([list(q) for q in pts])
+        self.edit_selected = i
+        self.editSelected.emit(i)
+        self._drag = {"key": ("handle", i), "start": e.pos(), "moved": False}
+        self.update()
+
+    def remove_handle(self):
+        if self.edit_points is not None and 0 <= self.edit_selected < len(self.edit_points):
+            pts = [q for k, q in enumerate(self.edit_points) if k != self.edit_selected]
+            self.edit_points = pts
+            self.edit_selected = min(self.edit_selected, len(pts) - 1)
+            self.editSelected.emit(self.edit_selected)
+            self.editPointsChanged.emit([list(q) for q in pts])
+            self.update()
+
     @guarded
     def mouseMoveEvent(self, e):
+        if self._last is None and self.edit_points is not None:
+            hover = self._pick_arrow(e.x(), e.y()) if not e.buttons() else None
+            if hover != self._edit_hover:
+                self._edit_hover = hover
+                self.update()
+            return
         if self._last is None:
             hover = self._pick_gizmo(e.x(), e.y()) if not e.buttons() else None
             if hover != self._hover_axis:
@@ -765,6 +915,26 @@ class SceneView(QtWidgets.QOpenGLWidget):
         if not drag["moved"] and (e.pos() - drag["start"]).manhattanLength() < 4:
             return
         drag["moved"] = True
+        if drag["key"][:1] == ("handle",):
+            i = drag["key"][1]
+            if self.edit_points is not None and i < len(self.edit_points):
+                ro, rd = self.ray(e.x(), e.y())
+                if drag.get("handle_axis") is not None:
+                    k = drag["handle_axis"]
+                    t = _line_param(ro, rd, drag["q0"] + (0, 2, 0), np.eye(3)[k])
+                    if t is not None and drag["t0"] is not None:
+                        q = drag["q0"].copy()
+                        q[k] += t - drag["t0"]
+                        self.edit_points[i] = list(q)
+                        self.statusMessage.emit("%s %.0f" % ("XYZ"[k], q[k]))
+                else:
+                    hit = self.plane_hit(ro, rd, float(self.edit_points[i][1]))
+                    if hit is not None:
+                        self.edit_points[i] = list(hit)
+                        self.statusMessage.emit("%.0f, %.0f" % (hit[0], hit[2]))
+                self.editPointsMoving.emit([list(q) for q in self.edit_points])
+            self.update()
+            return
         if "axis" in drag:
             it = self.item(drag["key"])
             if it is not None:
@@ -817,6 +987,14 @@ class SceneView(QtWidgets.QOpenGLWidget):
 
     @guarded
     def mouseReleaseEvent(self, e):
+        if e.button() == QtCore.Qt.RightButton and self._press is not None and self.edit_points is not None and \
+                (e.pos() - self._press[1]).manhattanLength() < 4:
+            i = self.pick_handle(e.x(), e.y())
+            if i >= 0:                                     # right click on a handle: remove it
+                self.edit_selected = i
+                self.remove_handle()
+            self._press, self._last = None, None
+            return
         if e.button() == QtCore.Qt.RightButton and self._press is not None and \
                 (e.pos() - self._press[1]).manhattanLength() < 4:
             rid = self.pick_route(e.x(), e.y())
@@ -825,6 +1003,10 @@ class SceneView(QtWidgets.QOpenGLWidget):
         drag, self._drag = self._drag, None
         self._last = None
         if drag is None or not drag["moved"]:
+            return
+        if drag["key"][:1] == ("handle",):
+            if self.edit_points is not None:
+                self.editPointsChanged.emit([list(q) for q in self.edit_points])
             return
         if drag["key"][:1] == ("point",):
             pid = drag["key"][1]
@@ -839,11 +1021,15 @@ class SceneView(QtWidgets.QOpenGLWidget):
         self.update()
 
     def keyPressEvent(self, e):
-        if self.editable and not e.modifiers() and e.key() in self.MODE_KEYS:
+        if self.editable and not e.modifiers() and self.MODE_KEYS.get(e.key()) in self.modes:
             self.set_mode(self.MODE_KEYS[e.key()])
         elif self.editable and not e.modifiers() and e.key() == QtCore.Qt.Key_X:
             self.set_space("local" if self.space == "world" else "world")
             self.statusMessage.emit("Gizmo axes: %s" % self.space)
+        elif self.edit_points is not None and e.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
+            self.remove_handle()
+        elif self.edit_points is not None and e.key() == QtCore.Qt.Key_Escape and self._drag is None:
+            self.editCancel.emit()
         elif e.key() == QtCore.Qt.Key_F:
             self.frame_selection()
         elif e.key() == QtCore.Qt.Key_Escape and self._drag is not None:

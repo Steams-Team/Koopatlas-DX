@@ -23,6 +23,7 @@ from pathlib import Path
 from . import archive, bfres, offsets, rules
 
 TITLE_ID = "0100EA80032EA000"
+TEXTURE_STEPS = (2048, 1024, 512, 256)   # px: largest side of added textures, tried in turn until a world fits
 WORLD_RE = re.compile(r"CS_(W(\d)([ab]?))[._]", re.IGNORECASE)
 POINT_COLUMNS = [rules.COLUMNS[i] for i in range(9)]
 ROUTE_TYPES_KNOWN = rules.ROUTE_TYPES
@@ -271,7 +272,19 @@ class World:
 
     def needs_marker_rebuild(self):
         paths = {p for p, _w in rules.map_paths(self.point_rows, self.route_rows)}
-        return bool(self.new_bones) or bool(paths - self._orig_paths - set(self.bones))
+        return bool(self.new_bones) or bool(paths - self._orig_paths - set(self.bones)) or bool(self._walk_at_end(
+            [b.name for b in self.marker.bones]))
+
+    @staticmethod
+    def _walk_at_end(names):
+        """[path] + walk when a path's walk ends the bone list, else []. The game reads the bone after a walk's last
+        point (0x60182E04) and crashes on the missing name (exports before 0.16.2 could do this)."""
+        if not names or names[-1][:1] not in ("F", "K"):
+            return []
+        for path, walk in rules.paths_from_bones(names):
+            if walk and walk[-1] == names[-1]:
+                return [path] + list(walk)
+        return []
 
     def marker_order(self):
         """Bone order for the rebuilt map-point model. The game's own order is kept; only paths the editor added or
@@ -301,6 +314,13 @@ class World:
             order[at:at] = [path] + list(walk)
             for q in walk:
                 owner[q] = path
+        tail = self._walk_at_end(order)
+        if tail:
+            # never last (see _walk_at_end): before the first non-F/K bone the walk ends on that bone, no lone F/K
+            # joins it, and the path bone ends whatever walk came before
+            del order[-len(tail):]
+            at = next((i for i, q in enumerate(order) if q[0] not in "FK"), len(order))
+            order[at:at] = tail
         lone = [q for q in self.new_bones if q not in order]
         # F/K on no walk go first (after a path bone they would join its walk); W points can close the list
         return [q for q in lone if q[0] in "FK"] + order + [q for q in lone if q[0] not in "FK"]
@@ -340,7 +360,8 @@ class World:
         """The routemake items of the new appear animations. objects: {added object name: [its shape names]} from the
         model edits (worldedit.apply) - an appear animation of an object added from DAE/FBX takes those shapes."""
         from . import events
-        removed = {tuple(r) for r in (self.model_edits or {}).get("remove", [])}
+        from . import worldedit
+        removed = set(worldedit.removed_keys(self.model_edits))
         items = []
         for m in self.route_makes:
             shapes = [s for s in m.get("shapes", []) if (m["source_model"], s) not in removed]
@@ -405,10 +426,13 @@ class World:
                 return r
         return None
 
-    def load_offsets(self, model_dir):
-        """Load MarioOffsetData/LookOffsetData for this world number from a romfs/Model folder (if present)."""
+    def load_offsets(self, model_dir, missing_only=False):
+        """Load MarioOffsetData/LookOffsetData for this world number from a romfs/Model folder (if present).
+        missing_only: only the tables not loaded yet (the game's folder fills in what a mod folder lacks)."""
         model_dir = Path(model_dir)
         for attr, cls, stem in (("mario", offsets.MarioOffsetTable, "MarioOffsetDataW%d.bin"), ("look", offsets.LookOffsetTable, "LookOffsetDataW%d.bin")):
+            if missing_only and getattr(self, attr, None) is not None:
+                continue
             p = model_dir / (stem % self.number)
             if p.exists():
                 table = cls.load(p)
@@ -620,10 +644,25 @@ class World:
         if marker and self.needs_marker_rebuild():           # new points / paths: rebuild the map-point model
             data = self.rebuild_marker(data)
         objects = {}
+        self.export_notes = []
         if self.has_model_edits():                           # model edits through the model writer
-            from . import worldedit
-            info = {}
-            data = worldedit.apply(data, self.model_edits, self, info=info)
+            from . import worldedit, export2d
+            # The game keeps every world archive in one fixed heap: a 7.6 MB .glb volcano added to the 13.5 MB Yoshi's
+            # Island test mod made it 17.7 MB, World 5b's archive no longer fitted, and the game crashed at boot
+            # (2026-12-02). Added and replaced textures come down a size step until the archive fits.
+            others = sum(len(d) for n, d in self.entries if n != self.bfres_member)
+            edits = self.model_edits
+            sized = bool(edits.get("add") or edits.get("textures") or any(
+                e.get("texture") for e in (edits.get("shapes") or {}).values()))
+            steps = TEXTURE_STEPS if sized else TEXTURE_STEPS[:1]
+            src = data
+            for cap in steps:
+                info = {}
+                data = worldedit.apply(src, edits, self, max_texture=cap, info=info)
+                if others + len(data) <= export2d.WORLD_SIZE_SAFE:
+                    break
+            if sized and cap != steps[0]:
+                self.export_notes.append("Added textures were made %d px at most to keep the world archive small." % cap)
             objects = info.get("object_shapes", {})
         if self.route_copies:                                # appear animations copied to new paths
             data = self.apply_route_copies(data)
@@ -639,8 +678,16 @@ class World:
             raise WorldError("The export folder is the folder you opened the files from; choose a separate mod folder.")
         model_dir.mkdir(parents=True, exist_ok=True)
         written = []
+        self.export_notes = []
         if self.changed_members():
             entries = self.build_archive()
+            from . import export2d
+            unpacked = sum(len(d) for _n, d in entries)
+            verdict, sentence = export2d.size_verdict(unpacked)
+            if verdict == "over":
+                raise WorldError(sentence + " Nothing was written.")
+            if verdict == "tight":
+                self.export_notes = list(getattr(self, "export_notes", [])) + [sentence]
             out = model_dir / self.archive_name
             archive.write_szs(out, entries, self.info, compress=compress, compressor=compressor)
             back = dict(archive.read_szs(out)[0])

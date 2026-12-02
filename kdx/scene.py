@@ -33,9 +33,10 @@ def material_color(model_name, mat_name):
     return base[int(hashlib.md5(mat_name.encode("utf-8", "replace")).hexdigest(), 16) % len(base)]
 
 
-def mesh_arrays(model):
-    """Flat-shaded triangle soup for one model: float32 (n*3, 9) array, or None if it has no triangles."""
-    m = bfres.build_mesh(model)
+def mesh_arrays(model, shapes=None):
+    """Flat-shaded triangle soup for one model: float32 (n*3, 9) array, or None if it has no triangles. shapes: only
+    these shape names."""
+    m = bfres.build_mesh(model, shapes)
     if not m.faces:
         return None
     V = np.asarray(m.vertices, np.float32)
@@ -84,11 +85,11 @@ def is_shadow_decal(batch, tex):
 ORDER = {"opaque": 0, "mask": 1, "translucent": 2}
 
 
-def textured_arrays(model):
+def textured_arrays(model, shapes=None):
     """(float32 (n, 11) array: position, normal, colour, uv per vertex; [Batch] sorted opaque, mask, translucent;
     int32 (n,) bone index per vertex, -1 for model space), or None. Normals are the model's own (_n0) where it has
-    them, else the face normal."""
-    m = bfres.build_mesh(model)
+    them, else the face normal. shapes: only these shape names."""
+    m = bfres.build_mesh(model, shapes)
     if not m.faces:
         return None
     mats = {mat.name: mat for mat in model.materials}

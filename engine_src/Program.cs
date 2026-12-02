@@ -60,7 +60,7 @@ static class Program
                 bones.Add(new JObject { ["name"] = b.Name, ["parent"] = b.ParentIndex, ["smooth"] = b.SmoothMatrixIndex, ["rigid"] = b.RigidMatrixIndex });
             models.Add(new JObject
             {
-                ["name"] = kv.Key, ["bones"] = bones, ["shapes"] = m.Shapes.Count, ["materials"] = new JArray(m.Materials.Keys),
+                ["name"] = kv.Key, ["bones"] = bones, ["shapes"] = m.Shapes.Count, ["shape_layouts"] = new JArray(m.Shapes.Values.Select(sh => sh.Name + " " + m.Materials[sh.MaterialIndex].Name + " " + string.Join(",", sh.VertexBuffer.Attributes.Keys) + " " + sh.Meshes[0].IndexCount)), ["materials"] = new JArray(m.Materials.Keys),
                 ["matrix_to_bone"] = m.Skeleton.MatrixToBoneList?.Count ?? 0,
                 ["inverse_matrices"] = m.Skeleton.InverseModelMatrices?.Count ?? 0,
             });
@@ -185,6 +185,7 @@ static class Program
                 {
                     ["archive"] = sa?.ShaderArchiveName, ["shading_model"] = sa?.ShadingModelName, ["options"] = opts,
                     ["sampler_assigns"] = samplers, ["attrib_assigns"] = attribs, ["params"] = parms,
+                    ["render_infos"] = RenderInfoJson(m),
                     ["textures"] = new JArray(m.TextureRefs.Select(t => t.Name)), ["samplers"] = new JArray(m.Samplers.Keys),
                     ["wrap"] = new JObject(m.Samplers.Keys.Select(k => (object)new JProperty(k,
                         m.Samplers[k].TexSampler.ClampX + "/" + m.Samplers[k].TexSampler.ClampY)).ToArray()),
@@ -205,6 +206,56 @@ static class Program
         foreach (var a in h.Attributes)
             n.Attributes.Add(new VertexBufferHelperAttrib { Name = a.Name, Format = a.Format, Data = a.Data.ToArray() });
         return n.ToVertexBuffer();
+    }
+
+    // Turn a shape about x so its up (0, 1, 0) becomes (0, cos, sin): lying on ground that rises towards -z by tan(deg).
+    // Positions, normals, tangents and binormals turn; the sub-mesh boxes are refitted round the turned positions.
+    static void TiltShape(Shape s, float deg)
+    {
+        double r = deg * Math.PI / 180.0;
+        float c = (float)Math.Cos(r), sn = (float)Math.Sin(r);
+        var h = new VertexBufferHelper(s.VertexBuffer, ByteOrder.LittleEndian);
+        float[] lo = { float.MaxValue, float.MaxValue, float.MaxValue }, hi = { float.MinValue, float.MinValue, float.MinValue };
+        foreach (var a in h.Attributes)
+        {
+            char kind = a.Name.Length > 1 ? a.Name[1] : ' ';
+            if (kind != 'p' && kind != 'n' && kind != 't' && kind != 'b') continue;
+            for (int i = 0; i < a.Data.Length; i++)
+            {
+                var v = a.Data[i];
+                a.Data[i] = new Vector4F(v.X, v.Y * c - v.Z * sn, v.Y * sn + v.Z * c, v.W);
+                if (kind == 'p')
+                {
+                    var p = a.Data[i];
+                    lo[0] = Math.Min(lo[0], p.X); lo[1] = Math.Min(lo[1], p.Y); lo[2] = Math.Min(lo[2], p.Z);
+                    hi[0] = Math.Max(hi[0], p.X); hi[1] = Math.Max(hi[1], p.Y); hi[2] = Math.Max(hi[2], p.Z);
+                }
+            }
+        }
+        s.VertexBuffer = h.ToVertexBuffer();
+        if (lo[0] <= hi[0] && s.SubMeshBoundings != null)
+            for (int i = 0; i < s.SubMeshBoundings.Count; i++)
+                s.SubMeshBoundings[i] = new Bounding
+                {
+                    Center = new Vector3F((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2),
+                    Extent = new Vector3F((hi[0] - lo[0]) / 2, (hi[1] - lo[1]) / 2, (hi[2] - lo[2]) / 2),
+                };
+    }
+
+    // Every written world goes through here. BfresLibrary's Switch shape-animation writer is unfinished
+    // (ShapeAnimParser.Write stops after the name and path, 0x20 of the struct's 0x60 bytes) yet the file header
+    // still gets relocation entries for a whole one: they ran over the memory pool and the embedded textures'
+    // pointers, which the game then relocated twice, and World 2a (CS_W2a_Quicksand, the only shape animation in
+    // the vanilla worlds) crashed at load in nn::util::BinaryFileHeader::IsRelocated. The quicksand model stays (the
+    // map looks it up by name, MapModel::createDecorateAnimModelCore_); only its morph animation is left out.
+    static void SaveRes(ResFile res, string path)
+    {
+        if (res.IsPlatformSwitch && res.ShapeAnims.Count > 0)
+        {
+            Console.WriteLine("left out " + res.ShapeAnims.Count + " shape animation(s): " + string.Join(", ", res.ShapeAnims.Keys));
+            res.ShapeAnims.Clear();
+        }
+        res.Save(path);
     }
 
     static Shape CopyShape(Shape s)
@@ -284,8 +335,11 @@ static class Program
     // with its own block height (halved while the level is no taller than half of it, as the game's own textures:
     // Bake_CS_W1_World 1024x512 BC3 has 11 levels at 0, 524288, 655360...) and the levels are packed back to back.
     // Bntx keeps TextureData[0][level] as the bytes from that level's offset to the end (how it loads vanilla ones).
-    static Bntx.Texture NewTexture(Bntx.Texture like, string name, uint w, uint h, byte[] rgba, bool bc1 = false, int mips = 1)
+    // block: 0 RGBA8, 8 BC1, 16 BC3 (BC1 colour block after a BC4 alpha block: smooth cut-out edges, kdx texture.encode_bc3)
+    static Bntx.Texture NewTexture(Bntx.Texture like, string name, uint w, uint h, byte[] rgba, int block = 0, int mips = 1)
     {
+        bool bc1 = block > 0;
+        uint bpb = (uint)Math.Max(block, 8);
         uint bh = bc1 ? BlockHeight(DivRoundUp(h, 4)) : BlockHeight(h);
         byte[] data;
         var offsets = new List<long> { 0 };
@@ -300,25 +354,26 @@ static class Program
                 uint wb = DivRoundUp(lw, 4), hb = DivRoundUp(lh, 4);
                 uint lbh = bh;
                 while (lbh > 1 && hb <= (lbh / 2) * 8) lbh /= 2;
-                int n = (int)(wb * hb * 8);
+                int n = (int)(wb * hb * bpb);
                 var lin = new byte[n];
                 System.Buffer.BlockCopy(rgba, src, lin, 0, n);
                 src += n;
                 offsets.Add(all.Count);
-                all.AddRange(Swizzle(lin, wb, hb, 8, lbh));
+                all.AddRange(Swizzle(lin, wb, hb, bpb, lbh));
             }
             data = all.ToArray();
         }
         else
         {
             mips = 1;
-            data = bc1 ? Swizzle(rgba, DivRoundUp(w, 4), DivRoundUp(h, 4), 8, bh) : Swizzle(rgba, w, h, 4, bh);
+            data = bc1 ? Swizzle(rgba, DivRoundUp(w, 4), DivRoundUp(h, 4), bpb, bh) : Swizzle(rgba, w, h, 4, bh);
         }
         var levels = offsets.Select(o => data.Skip((int)o).ToArray()).ToList();
         var t = new Bntx.Texture
         {
             Name = name, Path = "", Width = w, Height = h, Depth = 1, MipCount = (uint)mips, ArrayLength = 1,
-            Format = bc1 ? (Bntx.GFX.SurfaceFormat)0x1A01 : Bntx.GFX.SurfaceFormat.R8_G8_B8_A8_UNORM,   // BC1_UNORM
+            Format = block == 16 ? (Bntx.GFX.SurfaceFormat)0x1C01 : bc1 ? (Bntx.GFX.SurfaceFormat)0x1A01   // BC3 / BC1_UNORM
+                                 : Bntx.GFX.SurfaceFormat.R8_G8_B8_A8_UNORM,
             ChannelRed = Bntx.GFX.ChannelType.Red, ChannelGreen = Bntx.GFX.ChannelType.Green,
             ChannelBlue = Bntx.GFX.ChannelType.Blue, ChannelAlpha = Bntx.GFX.ChannelType.Alpha,
             Dim = like.Dim, SurfaceDim = like.SurfaceDim, TileMode = Bntx.GFX.TileMode.Default, Swizzle = 0,
@@ -333,6 +388,12 @@ static class Program
     }
 
     static readonly string[] Needed = { "_p0", "_n0", "_c0", "_u0", "_u1" };
+    // World 9's ground has tangents instead of vertex colours (CS_W9a_World / CS_W9b_World mtGrass): used when no shape
+    // has the usual layout; the writer fills the tangent frame from the normal and leaves the colour out.
+    static readonly string[] NeededTangent = { "_p0", "_n0", "_t0", "_b0", "_u0", "_u1" };
+    // World 9b's CS_W9b_World has no ground, only the mushroom base (mtKinokoBase): tangents and colours
+    static readonly string[] NeededTangentColour = { "_p0", "_n0", "_t0", "_b0", "_c0", "_u0", "_u1" };
+    static bool HasLayout(Shape s, string[] l) => s.VertexBuffer.Attributes.Count == l.Length && l.All(a => s.VertexBuffer.Attributes.ContainsKey(a));
 
     // The ground material every part copies: the model's largest shape in the vertex layout we write (donor), and
     // donors per render mode (gsys_render_state_mode): a part with "mode": "mask" (alpha cut-out) or "translucent"
@@ -351,11 +412,13 @@ static class Program
         var s = terrain.Shapes.Values
             .Where(x => terrain.Materials[x.MaterialIndex].ShaderAssign?.ShadingModelName == "nw4f_cs_route_shader"
                         && terrain.Materials[x.MaterialIndex].ShaderParams.ContainsKey("texmtx0")
-                        && x.VertexBuffer.Attributes.Count == RouteNeeded.Length
-                        && RouteNeeded.All(a => x.VertexBuffer.Attributes.ContainsKey(a)))
+                        && RouteNeeded.All(a => x.VertexBuffer.Attributes.ContainsKey(a))
+                        // World 9b's routes also carry vertex colours (_c0), which the writer has
+                        && x.VertexBuffer.Attributes.Keys.All(k => RouteNeeded.Contains(k) || k == "_c0"))
             // a plain path (MaskOpaque, the mask NSMBW's texMaskOpaque matches, plus the _msk edge mask) before the
             // secret ones (World 1's mtRW102W1S0a has its own "Mask" and no edge mask)
-            .OrderByDescending(x => terrain.Materials[x.MaterialIndex].TextureRefs.Any(t => t.Name == "MaskOpaque")
+            .OrderByDescending(x => x.VertexBuffer.Attributes.Count == RouteNeeded.Length)   // the usual layout first
+            .ThenByDescending(x => terrain.Materials[x.MaterialIndex].TextureRefs.Any(t => t.Name == "MaskOpaque")
                                     && terrain.Materials[x.MaterialIndex].TextureRefs.Any(t => t.Name.EndsWith("_msk")))
             .ThenByDescending(x => x.Meshes[0].IndexCount).FirstOrDefault();
         mat = s == null ? null : terrain.Materials[s.MaterialIndex];
@@ -365,9 +428,9 @@ static class Program
 
     static Dictionary<string, Material> Donors(Model terrain, string name, out Shape donor)
     {
-        donor = terrain.Shapes.Values
-            .Where(s => s.VertexBuffer.Attributes.Count == Needed.Length && Needed.All(a => s.VertexBuffer.Attributes.ContainsKey(a)))
-            .OrderByDescending(s => s.Meshes[0].IndexCount).FirstOrDefault()
+        donor = terrain.Shapes.Values.Where(s => HasLayout(s, Needed)).OrderByDescending(s => s.Meshes[0].IndexCount).FirstOrDefault()
+            ?? terrain.Shapes.Values.Where(s => HasLayout(s, NeededTangent)).OrderByDescending(s => s.Meshes[0].IndexCount).FirstOrDefault()
+            ?? terrain.Shapes.Values.Where(s => HasLayout(s, NeededTangentColour)).OrderByDescending(s => s.Meshes[0].IndexCount).FirstOrDefault()
             ?? throw new Exception("no ground shape with the expected vertex layout in " + name);
         Material donorMat = terrain.Materials[donor.MaterialIndex];
         var modeDonor = new Dictionary<string, Material> { ["opaque"] = donorMat };
@@ -396,13 +459,27 @@ static class Program
         return (Bntx.BntxFile)ext.LoadedFileData;
     }
 
+    static JObject RenderInfoJson(Material m)
+    {
+        var o = new JObject();
+        foreach (var r in m.RenderInfos)
+        {
+            try { o[r.Key] = string.Join(",", r.Value.GetValueStrings()); continue; } catch { }
+            try { o[r.Key] = string.Join(",", r.Value.GetValueSingles()); continue; } catch { }
+            try { o[r.Key] = string.Join(",", r.Value.GetValueInt32s()); } catch { }
+        }
+        return o;
+    }
+
+    static int BlockBytes(JToken t) => t["bc3"] != null ? 16 : t["bc1"] != null ? 8 : 0;
+
     static byte[] TexturePixels(JToken t, Material donorMat)
     {
         // {"neutral_light": [brightness, alpha]} makes a 16x16 baked-light texture whose colour times the donor's
         // gsys_bake_light_scale is grey: World 1's grass scales light by (0.78, 1.17, 0.71), which would tint white
         // eggs and castles green.
         uint w = (uint)t["width"], h = (uint)t["height"];
-        if (t["neutral_light"] == null) return File.ReadAllBytes((string)(t["bc1"] ?? t["rgba"]));
+        if (t["neutral_light"] == null) return File.ReadAllBytes((string)(t["bc1"] ?? t["bc3"] ?? t["rgba"]));
         float bright = (float)t["neutral_light"][0];
         var scale = donorMat != null && donorMat.ShaderParams.ContainsKey("gsys_bake_light_scale")
             ? (float[])donorMat.ShaderParams["gsys_bake_light_scale"].DataValue : new float[] { 1, 1, 1 };
@@ -424,7 +501,7 @@ static class Program
         {
             string name = (string)t["name"];
             if (bntx.TextureDict.ContainsKey(name)) throw new Exception("texture already exists: " + name);
-            var tex = NewTexture(like, name, (uint)t["width"], (uint)t["height"], TexturePixels(t, donorMat), t["bc1"] != null, (int?)t["mips"] ?? 1);
+            var tex = NewTexture(like, name, (uint)t["width"], (uint)t["height"], TexturePixels(t, donorMat), BlockBytes(t), (int?)t["mips"] ?? 1);
             bntx.Textures.Add(tex);
             bntx.TextureDict.Add(name);
             res.Textures.Add(name, new BfresLibrary.Switch.SwitchTexture(bntx, tex));
@@ -455,6 +532,7 @@ static class Program
             mat.Import(matFiles.ContainsKey(pmode) ? matFiles[pmode] : matFiles["opaque"], res);
             mat.Name = (string)part["material_name"];
             if (model.Materials.ContainsKey(mat.Name)) throw new Exception("material already exists: " + mat.Name);
+            if (!route && (bool?)part["blend"] == true) MakeTranslucent(mat);
             if (route && part["mask_offset"] != null)
             {
                 var prm = mat.ShaderParams["texmtx0"];
@@ -466,23 +544,34 @@ static class Program
             // "wrap": [u, v] of repeat / clamp / mirror on the albedo's sampler (NSMBW clamps its path and mushroom
             // textures across; the donor repeats). Samplers pair with texture refs by index.
             var wrap = part["wrap"] as JArray;
+            // A slot is known by its texture's name (vanilla: *_alb, *_spm, Bake_*) or, for a donor whose textures
+            // Koopatlas DX named (a world it built: kdx_m09, kdx_black, kdx_bake0), by its sampler (_a0, _s0, _b0, _b1).
+            // By name alone, an object added to such a world kept the donor's textures (2026-12-02, test mod 14).
+            var samplerNames = mat.Samplers.Keys.ToList();
+            string Slot(int ti) => ti < samplerNames.Count ? samplerNames[ti] : "";
             for (int ti = 0; ti < mat.TextureRefs.Count && wrap != null; ti++)
-                if (mat.TextureRefs[ti].Name.EndsWith("_alb") && ti < mat.Samplers.Count)
+                if ((mat.TextureRefs[ti].Name.EndsWith("_alb") || Slot(ti) == "_a0") && ti < mat.Samplers.Count)
                 {
                     var ts = mat.Samplers[ti].TexSampler;
                     ts.ClampX = Clamp((string)wrap[0]);
                     ts.ClampY = Clamp((string)wrap[1]);
                 }
-            foreach (var tr in mat.TextureRefs)
+            for (int ti = 0; ti < mat.TextureRefs.Count; ti++)
             {
-                if (tr.Name.EndsWith("_alb")) tr.Name = (string)texmap["albedo"];
-                else if (tr.Name.EndsWith("_spm") && texmap["specular"] != null) tr.Name = (string)texmap["specular"];
+                var tr = mat.TextureRefs[ti];
+                string slot = Slot(ti);
+                if (tr.Name.EndsWith("_alb") || slot == "_a0") tr.Name = (string)texmap["albedo"];
+                else if ((tr.Name.EndsWith("_spm") || slot == "_s0") && texmap["specular"] != null) tr.Name = (string)texmap["specular"];
                 // Bake_<model>_g00_b00 is the ambient occlusion (one channel), _b01 the baked light (rgb) and its alpha
-                else if (tr.Name.StartsWith("Bake_") && (texmap["bake0"] ?? texmap["bake"]) != null)
-                    tr.Name = (string)((tr.Name.Contains("_b01") ? texmap["bake1"] : texmap["bake0"]) ?? texmap["bake"]);
+                else if ((tr.Name.StartsWith("Bake_") || slot == "_b0" || slot == "_b1") && (texmap["bake0"] ?? texmap["bake"]) != null)
+                    tr.Name = (string)(((tr.Name.StartsWith("Bake_") ? tr.Name.Contains("_b01") : slot == "_b1") ? texmap["bake1"] : texmap["bake0"]) ?? texmap["bake"]);
                 else if (tr.Name.StartsWith("lmDif") && texmap["lightmap_diffuse"] != null) tr.Name = (string)texmap["lightmap_diffuse"];
                 else if (tr.Name.StartsWith("lmSpc") && texmap["lightmap_specular"] != null) tr.Name = (string)texmap["lightmap_specular"];
                 else if (tr.Name.EndsWith("_msk") && texmap["edge_mask"] != null) tr.Name = (string)texmap["edge_mask"];
+                // the route mask (_o0): the route shader's alpha is albedo.a * clamp(edge + mask), and the game's
+                // MaskOpaque never drops below 0.27, so hidden art showed as a ghost; "route_mask" swaps in one that does
+                else if ((tr.Name == "MaskOpaque" || tr.Name == "Mask" || tr.Name == "MaskWater") && texmap["route_mask"] != null)
+                    tr.Name = (string)texmap["route_mask"];
                 else if (tr.Name.EndsWith("_nml") && texmap["normal"] != null) tr.Name = (string)texmap["normal"];
             }
             model.Materials.Add(mat.Name, mat);
@@ -505,6 +594,15 @@ static class Program
                     T[i] = new Vector4F(v[o + 14], v[o + 15], v[o + 16], v[o + 17]);
                     B[i] = new Vector4F(v[o + 18], v[o + 19], v[o + 20], v[o + 21]);
                     U2[i] = new Vector4F(v[o + 22], v[o + 23], 0, 0);
+                }
+                else if (donorVb.Attributes.ContainsKey("_t0"))      // tangent-layout ground (World 9): frame from the normal
+                {
+                    float nx = v[o + 3], ny = v[o + 4], nz = v[o + 5], d = nx;
+                    float tx = 1 - nx * d, ty = -ny * d, tz = -nz * d, tl = (float)Math.Sqrt(tx * tx + ty * ty + tz * tz);
+                    if (tl < 1e-4f) { tx = 0; ty = 0; tz = 1; tl = 1; }
+                    tx /= tl; ty /= tl; tz /= tl;
+                    T[i] = new Vector4F(tx, ty, tz, 1);
+                    B[i] = new Vector4F(ny * tz - nz * ty, nz * tx - nx * tz, nx * ty - ny * tx, 0);
                 }
                 for (int k = 0; k < 3; k++) { lo[k] = Math.Min(lo[k], v[o + k]); hi[k] = Math.Max(hi[k], v[o + k]); }
             }
@@ -532,6 +630,9 @@ static class Program
             var extent = new Vector3F(Math.Max(1, (hi[0] - lo[0]) / 2), Math.Max(1, (hi[1] - lo[1]) / 2), Math.Max(1, (hi[2] - lo[2]) / 2));
             shape.SubMeshBoundings = new List<Bounding> { new Bounding { Center = center, Extent = extent }, new Bounding { Center = center, Extent = extent } };
             shape.RadiusArray = new List<float> { (float)Math.Sqrt(extent.X * extent.X + extent.Y * extent.Y + extent.Z * extent.Z) };
+            // one sub-mesh: the sub-mesh culling tree of a vanilla one-sub-mesh shape, not the donor's (a big ground
+            // shape's tree names sub-meshes and boundings this shape does not have: land culled at the wrong times)
+            SingleSubMeshTree(res, shape);
             shape.KeyShapes = new ResDict<KeyShape>();
             model.VertexBuffers.Add(vb);
             model.Shapes.Add(shape.Name, shape);
@@ -563,7 +664,7 @@ static class Program
                 string name = (string)t["name"];
                 int i = bntx.Textures.Select((x, k) => x.Name == name ? k : -1).FirstOrDefault(k => k >= 0, -1);
                 if (i < 0) throw new Exception("no texture " + name);
-                var tex = NewTexture(bntx.Textures[i], name, (uint)t["width"], (uint)t["height"], TexturePixels(t, null), t["bc1"] != null, (int?)t["mips"] ?? 1);
+                var tex = NewTexture(bntx.Textures[i], name, (uint)t["width"], (uint)t["height"], TexturePixels(t, null), BlockBytes(t), (int?)t["mips"] ?? 1);
                 bntx.Textures[i] = tex;
                 res.Textures.RemoveKey(name);
                 res.Textures.Add(name, new BfresLibrary.Switch.SwitchTexture(bntx, tex));
@@ -583,7 +684,7 @@ static class Program
         foreach (var e in spec["shape_edits"] as JArray ?? new JArray()) EditShape(res, (JObject)e);
         if (adding)
             AddParts(res, res.Models[(string)add["model"]], ((JArray)add["parts"]).Cast<JObject>().ToList(), modeDonor, donor);
-        res.Save((string)spec["output"]);
+        SaveRes(res, (string)spec["output"]);
     }
 
     // rename <in> <old> <new> [out]: every model, texture (and texture reference), material and shape whose name
@@ -734,10 +835,30 @@ static class Program
         }
     }
 
-    // BfresLibrary saves a Switch sampler's wrap from TexSampler.ClampX/Y: Wrap -> Repeat, Mirror -> Mirror,
-    // ClampBorder -> ClampToEdge (the Wii's GX_CLAMP)
+    // BfresLibrary saves a Switch sampler's wrap from TexSampler.ClampX/Y: Wrap -> Repeat (0), Mirror -> Mirror (1),
+    // Clamp -> its "Clamp" (2), ClampBorder -> its "ClampToEdge" (3). On the GPU 2 is clamp to edge and 3 clamp to
+    // BORDER: the border colour bled into every clamped quad's outer texels as a thin dark frame (W1's pillar and
+    // locked paths). Vanilla clamped samplers (MaskOpaque's V) are 2.
     static GX2TexClamp Clamp(string w) =>
-        w == "clamp" ? GX2TexClamp.ClampBorder : w == "mirror" ? GX2TexClamp.Mirror : GX2TexClamp.Wrap;
+        w == "clamp" ? GX2TexClamp.Clamp : w == "mirror" ? GX2TexClamp.Mirror : GX2TexClamp.Wrap;
+
+    // A blended (translucent) copy of a material, as the game's own translucent materials are drawn (W8a
+    // mtBaseCloud0): mode translucent, colour blending (src alpha, 1 - src alpha), no depth writes, alpha test at 0.
+    // For pictures drawn half see-through (Newer's sunken airship): the mask donor cut them at 0.5.
+    static void MakeTranslucent(Material mat)
+    {
+        void Set(string k, string v)
+        {
+            if (!mat.RenderInfos.ContainsKey(k)) { var ri = new RenderInfo { Name = k }; ri.SetValue(new[] { v }); mat.RenderInfos.Add(k, ri); }
+            else mat.RenderInfos[k].SetValue(new[] { v });
+        }
+        Set("gsys_render_state_mode", "translucent");
+        Set("gsys_render_state_blend_mode", "color");
+        Set("gsys_depth_test_write", "false");
+        Set("gsys_color_blend_rgb_src_func", "src_alpha");
+        Set("gsys_color_blend_rgb_dst_func", "one_minus_src_alpha");
+        if (mat.RenderInfos.ContainsKey("gsys_alpha_test_value")) mat.RenderInfos["gsys_alpha_test_value"].SetValue(new[] { 0.0f });
+    }
 
     // ---- build --------------------------------------------------------------------------------------------------------
     //   spec: template, output, marker_model, terrain_model, keep_models[],
@@ -787,6 +908,17 @@ static class Program
         var parts = tspec["parts"] != null ? tspec["parts"].Cast<JObject>().ToList()
                                            : new List<JObject> { new JObject(tspec) { ["name"] = "kdx_terrain" } };
         terrain.Shapes.Clear(); terrain.Materials.Clear(); terrain.VertexBuffers.Clear();
+        // The terrain's root bone back at the origin. W2a, W5b and W8a place their vanilla ground with it (W2a: -64,
+        // 476.5, -100), but every shape here is new and in world space, like the point bones (kdx compensates the
+        // marker root for those): kept, it moved the whole ported ground off its points, and the map showed black
+        // round Mario after a pipe into World 2a (2026-12-02). No animation of these worlds drives the bone.
+        foreach (var b in terrain.Skeleton.Bones.Values.Where(b => b.ParentIndex < 0))
+        {
+            b.Position = new Vector3F(0, 0, 0);
+            b.FlagsTransform |= BoneFlagsTransform.TranslateZero;
+            if ((b.FlagsTransform & BoneFlagsTransform.Identity) == BoneFlagsTransform.Identity)
+                b.FlagsTransformCumulative |= BoneFlagsTransformCumulative.TranslateZero;
+        }
         AddParts(res, terrain, parts, modeDonor, donor, routeDonor);
         // 5. Map points: one bone per point (a copy of a vanilla point bone) and a copy of a vanilla marker shape.
         var marker = res.Models[markerName];
@@ -794,6 +926,11 @@ static class Program
         var templates = new Dictionary<string, Shape>();
         foreach (var kv in (JObject)spec["marker_shapes"])
             templates[kv.Key] = CopyShape(marker.Shapes[(string)kv.Value]);
+        // "marker_tilt" (degrees): a map leaning back towards the camera (kdx Project.tilted) gets its point markers
+        // laid along the ground, not flat and half under it. Only the copied shapes turn; the bones (where the game
+        // reads the points) stay unrotated.
+        if (spec["marker_tilt"] != null && (float)spec["marker_tilt"] != 0f)
+            foreach (var t in templates.Values) TiltShape(t, (float)spec["marker_tilt"]);
         var templateBone = sk.Bones.Values.First(b => b.ParentIndex == 0);
         var root = sk.Bones.Values.First(b => b.ParentIndex < 0);
         var rootName = sk.Bones.Keys.First(k => sk.Bones[k] == root);
@@ -823,7 +960,137 @@ static class Program
             marker.VertexBuffers.Add(s.VertexBuffer);
             marker.Shapes.Add(s.Name, s);
         }
-        res.Save((string)spec["output"]);
+        if (spec["prune_textures"] != null && (bool)spec["prune_textures"]) PruneTextures(res);
+        if (spec["clear_models"] != null)
+            ClearTextures(res, new HashSet<string>(spec["clear_models"].Select(x => (string)x)));
+        if (spec["shrink_textures"] != null && (bool)spec["shrink_textures"])   // "shrink_keep": models whose textures stay
+            ShrinkTextures(res, new HashSet<string>(keep.Concat((spec["shrink_keep"] ?? new JArray()).Select(x => (string)x))));
+        SaveRes(res, (string)spec["output"]);
+    }
+
+    static void SingleSubMeshTree(ResFile res, Shape shape)
+    {
+        var like = res.Models.Values.SelectMany(m => m.Shapes.Values).FirstOrDefault(x => x != shape && x.Meshes.Count > 0
+            && x.Meshes[0].SubMeshes.Count == 1 && x.SubMeshBoundingNodes != null && x.SubMeshBoundingNodes.Count > 0);
+        if (like != null)
+        {
+            shape.SubMeshBoundingNodes = like.SubMeshBoundingNodes.Select(n => new BoundingNode { LeftChildIndex = n.LeftChildIndex,
+                RightChildIndex = n.RightChildIndex, NextSibling = n.NextSibling, Unknown = n.Unknown,
+                SubMeshIndex = n.SubMeshIndex, SubMeshCount = n.SubMeshCount }).ToList();
+            shape.SubMeshBoundingIndices = new List<ushort>(like.SubMeshBoundingIndices ?? new List<ushort>());
+            int nb = Math.Max(1, like.SubMeshBoundings?.Count ?? 1);
+            var b0 = shape.SubMeshBoundings[0];
+            shape.SubMeshBoundings = Enumerable.Range(0, nb).Select(_ => new Bounding { Center = b0.Center, Extent = b0.Extent }).ToList();
+        }
+        else
+        {
+            shape.SubMeshBoundingNodes = new List<BoundingNode> { new BoundingNode { SubMeshIndex = 0, SubMeshCount = 1 } };
+            shape.SubMeshBoundingIndices = new List<ushort> { 0 };
+        }
+    }
+
+    // prune_textures: drop the template textures nothing uses any more (the replaced ground's own art, the removed road
+    // models' and decorations' bakes): 3-8 MB a world. Kept: every texture a material or a material animation (texture
+    // patterns) names, and every Bake_<kept model>_* (light maps the game may bind by the model's name).
+    static void PruneTextures(ResFile res)
+    {
+        var used = new HashSet<string>();
+        foreach (var m in res.Models.Values)
+            foreach (var mat in m.Materials.Values)
+                foreach (var t in mat.TextureRefs) used.Add(t.Name);
+        foreach (var a in res.MaterialAnims.Values)
+            if (a.TextureNames != null) foreach (var k in a.TextureNames.Keys) used.Add(k);
+        var bakes = new List<string>();   // light bakes are bound through material samplers like any texture
+        var bntx = TextureArchive(res);
+        int removed = 0;
+        for (int i = bntx.Textures.Count - 1; i >= 0; i--)
+        {
+            string name = bntx.Textures[i].Name;
+            if (used.Contains(name) || bakes.Any(p => name.StartsWith(p))) continue;
+            bntx.Textures.RemoveAt(i);
+            bntx.TextureDict.Remove(name);
+            if (res.Textures.ContainsKey(name)) res.Textures.RemoveKey(name);
+            removed++;
+        }
+        Console.WriteLine("pruned textures: " + removed);
+    }
+    // clear_models: the textures only these models use become 8x8 clear (alpha 0) of the same name, so the model and
+    // everything that binds it stay but it draws nothing: CloudBG, the vanilla sky and clouds round a world, which the
+    // game draws whatever its bones say and which hung over the Newer maps (2026-12-01; W8a's dark-cloud demo binds the
+    // model, F0340, so it is not removed).
+    static void ClearTextures(ResFile res, HashSet<string> models)
+    {
+        var mine = new HashSet<string>();
+        var others = new HashSet<string>();
+        foreach (var m in res.Models.Values)
+            foreach (var mat in m.Materials.Values)
+                foreach (var t in mat.TextureRefs) (models.Contains(m.Name) ? mine : others).Add(t.Name);
+        var bntx = TextureArchive(res);
+        var clear = new byte[8 * 8 * 4];
+        int n = 0;
+        for (int i = 0; i < bntx.Textures.Count; i++)
+        {
+            var old = bntx.Textures[i];
+            if (!mine.Contains(old.Name) || others.Contains(old.Name) || old.ArrayLength != 1 || old.Depth != 1) continue;
+            var tex = NewTexture(old, old.Name, 8, 8, clear);
+            bntx.Textures[i] = tex;
+            res.Textures.RemoveKey(old.Name);
+            res.Textures.Add(old.Name, new BfresLibrary.Switch.SwitchTexture(bntx, tex));
+            n++;
+        }
+        Console.WriteLine("cleared textures: " + n);
+    }
+
+    // shrink_textures: the template textures only the kept, hidden models use lose their two largest mip levels (a
+    // quarter of the width and height, a sixteenth of the bytes: the same picture, from the texture's own mips). They
+    // were 0.7-5.4 MB a world (W9b's CS_W9b_Universe 5.3 MB) of the GPU memory the twelve worlds share, which the
+    // ported ground textures need. Not stand-ins: some of these models do show (8x8 grey stand-ins turned World 1
+    // grey, 2026-12-01). Textures the visible models (keep_models, "shrink_keep") or our own parts (kdx_*) use stay,
+    // and so do cube/array textures, formats other than BC1-5 / RGBA8 and textures with too few levels.
+    static void ShrinkTextures(ResFile res, HashSet<string> visible, int drop = 2)
+    {
+        var used = new HashSet<string>();
+        foreach (var m in res.Models.Values)
+            if (visible.Contains(m.Name))
+                foreach (var mat in m.Materials.Values)
+                    foreach (var t in mat.TextureRefs) used.Add(t.Name);
+        var bntx = TextureArchive(res);
+        int n = 0;
+        long saved = 0;
+        for (int i = 0; i < bntx.Textures.Count; i++)
+        {
+            var old = bntx.Textures[i];
+            uint layout = (uint)old.Format >> 8;
+            uint blk = layout >= 0x1A && layout <= 0x1E ? 4u : layout == 0x0B || layout == 0x0C ? 1u : 0u;
+            if (used.Contains(old.Name) || old.Name.StartsWith("kdx") || old.ArrayLength != 1 || old.Depth != 1 || blk == 0
+                || old.MipCount <= drop || old.MipOffsets == null || old.MipOffsets.Length < old.MipCount
+                || old.TextureData == null || old.TextureData[0].Count <= drop) continue;
+            uint w = Math.Max(1u, old.Width >> drop), h = Math.Max(1u, old.Height >> drop);
+            uint lbh = 1u << (int)old.BlockHeightLog2, hb = DivRoundUp(h, blk);
+            while (lbh > 1 && hb <= (lbh / 2) * 8) lbh /= 2;           // the block height the GPU gives that level
+            long baseOff = old.MipOffsets[drop];
+            byte[] data = old.TextureData[0][drop];
+            var offs = old.MipOffsets.Skip(drop).Take((int)old.MipCount - drop).Select(o => o - baseOff).ToArray();
+            var levels = offs.Select(o => data.Skip((int)o).ToArray()).ToList();
+            var t = new Bntx.Texture
+            {
+                Name = old.Name, Path = old.Path, Width = w, Height = h, Depth = 1, MipCount = old.MipCount - (uint)drop,
+                ArrayLength = 1, Format = old.Format, ChannelRed = old.ChannelRed, ChannelGreen = old.ChannelGreen,
+                ChannelBlue = old.ChannelBlue, ChannelAlpha = old.ChannelAlpha, Dim = old.Dim, SurfaceDim = old.SurfaceDim,
+                TileMode = old.TileMode, Swizzle = old.Swizzle, AccessFlags = old.AccessFlags, Flags = old.Flags,
+                SampleCount = old.SampleCount, textureLayout = old.textureLayout, textureLayout2 = old.textureLayout2,
+                Regs = old.Regs, MipOffsets = offs, Alignment = old.Alignment, ReadTextureLayout = old.ReadTextureLayout,
+                BlockHeightLog2 = (uint)Math.Log(lbh, 2), ImageSize = (uint)data.Length,
+                TextureData = new List<List<byte[]>> { levels },
+                UserData = old.UserData ?? new List<Bntx.UserData>(), UserDataDict = old.UserDataDict ?? new Bntx.ResDict(),
+            };
+            saved += old.ImageSize - t.ImageSize;
+            bntx.Textures[i] = t;
+            res.Textures.RemoveKey(old.Name);
+            res.Textures.Add(old.Name, new BfresLibrary.Switch.SwitchTexture(bntx, t));
+            n++;
+        }
+        Console.WriteLine("shrunk textures: " + n + " (" + saved + " bytes)");
     }
     // ---- marker -------------------------------------------------------------------------------------------------------
     //   spec: input, output, marker_model, points [{name, position [x,y,z] (root space), marker (kind or null)}],
@@ -881,7 +1148,7 @@ static class Program
             c.Name = name + "__mtCourseOBJ";
             Attach(c, name);
         }
-        res.Save((string)spec["output"]);
+        SaveRes(res, (string)spec["output"]);
     }
     // ---- routecopy ----------------------------------------------------------------------------------------------------
     //   spec: input, output, copies [{source, target, offset [x,y,z]}]
@@ -940,7 +1207,7 @@ static class Program
                     dict.Add(dst + suffix, ma);
                 }
             }
-            res.Save((string)spec["output"]);
+            SaveRes(res, (string)spec["output"]);
         }
         finally { try { Directory.Delete(tmp, true); } catch { } }
     }
@@ -1082,7 +1349,7 @@ static class Program
                 a.BindIndices = Enumerable.Range(0, a.BoneAnims.Count).Select(i => (ushort)i).ToArray();
                 res.SkeletalAnims.Add(dst, a);
             }
-            res.Save((string)spec["output"]);
+            SaveRes(res, (string)spec["output"]);
         }
         finally { try { Directory.Delete(tmp, true); } catch { } }
     }
@@ -1249,7 +1516,7 @@ static class Program
         m.Materials = mats;
         res.Models.Add(dst, m);
         res.SkeletalAnims.Add(dst, a);
-        res.Save((string)spec["output"]);
+        SaveRes(res, (string)spec["output"]);
     }
 
     // KeyCurve with more modes: "step" holds each key until the next, "hermite" takes slopes (value per frame) at each key.

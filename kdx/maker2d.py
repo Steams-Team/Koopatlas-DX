@@ -64,17 +64,36 @@ class Palette(QtWidgets.QWidget):
 
     def set_tileset(self, tileset):
         self.tileset = tileset
+        self.obj = None                         # index of the Koopatlas object picked, or None
         self.sel = (0, 0, 0, 0)                 # column, row, columns wide, rows high
         self.setFixedSize(tileset.columns * TILE + 1, tileset.rows * TILE + 1)
         self.update()
         self.selectionChanged.emit()
 
     def pattern(self):
+        if self.obj is not None:
+            rows = self.tileset.objects[self.obj][0]
+            return [list(r) for r in rows] or [[-1]]
         c, r, w, h = self.sel
         return [[(r + dy) * self.tileset.columns + (c + dx) for dx in range(w + 1)] for dy in range(h + 1)]
 
+    def rect_pattern(self):
+        """What the Rectangle tool fills with: a picked Koopatlas object stretches to the rectangle (its edges stay,
+        its middle repeats, as in Koopatlas); otherwise the tiles picked repeat."""
+        if self.obj is not None:
+            from .koopatlas import object_tiles
+            obj = self.tileset.objects[self.obj]
+            return lambda w, h: object_tiles(obj, (w, h))
+        return self.pattern()
+
+    def select_object(self, k):
+        self.obj = k if k is not None and 0 <= k < len(self.tileset.objects) else None
+        self.update()
+        self.selectionChanged.emit()
+
     def select_tile(self, tile):
         if 0 <= tile < self.tileset.count:
+            self.obj = None
             self.sel = (tile % self.tileset.columns, tile // self.tileset.columns, 0, 0)
             self.update()
             self.selectionChanged.emit()
@@ -85,6 +104,7 @@ class Palette(QtWidgets.QWidget):
     @guarded
     def mousePressEvent(self, e):
         self._anchor = self._cell(e.pos())
+        self.obj = None
         self.sel = (*self._anchor, 0, 0)
         self.update()
 
@@ -112,10 +132,16 @@ class Palette(QtWidgets.QWidget):
             p.drawLine(x, 0, x, self.height())
         for y in range(0, self.height(), TILE):
             p.drawLine(0, y, self.width(), y)
-        c, r, w, h = self.sel
         p.setPen(QtGui.QPen(QtGui.QColor("#d946ef"), 2))
         p.setBrush(QtCore.Qt.NoBrush)
-        p.drawRect(c * TILE + 1, r * TILE + 1, (w + 1) * TILE - 2, (h + 1) * TILE - 2)
+        if self.obj is not None:                # the picked object's tiles
+            for row in self.tileset.objects[self.obj][0]:
+                for t in row:
+                    if 0 <= t < self.tileset.count:
+                        p.drawRect((t % self.tileset.columns) * TILE + 1, (t // self.tileset.columns) * TILE + 1, TILE - 2, TILE - 2)
+        else:
+            c, r, w, h = self.sel
+            p.drawRect(c * TILE + 1, r * TILE + 1, (w + 1) * TILE - 2, (h + 1) * TILE - 2)
         p.end()
 
 
@@ -534,7 +560,8 @@ class Canvas(QtWidgets.QGraphicsView):
                 break
             dd -= L
         kind = kinds[seg] if kinds else "道"
-        w["t"] += RA.walk_speed(kind) * 0.033
+        spd = self._route_speed(pts[seg], pts[seg + 1]) if len(pts) > seg + 1 else 1.0
+        w["t"] += RA.walk_speed(kind) * spd * 0.033
         if not lens or w["t"] >= sum(lens):
             w["leg"] += 1
             w["t"] = 0.0
@@ -572,6 +599,12 @@ class Canvas(QtWidgets.QGraphicsView):
             if set(rules.route_ends(r["id"]) or ()) == {a, b}:
                 return r
         return None
+
+    def _route_speed(self, a, b):
+        for r in self.maker.project.routes:
+            if set(rules.route_ends(r["id"]) or ()) == {a, b}:
+                return float(r.get("speed", 1.0))
+        return 1.0
 
     def _route_kind(self, a, b):
         """The action of the route between points a and b (either direction)."""
@@ -1162,7 +1195,7 @@ class Canvas(QtWidgets.QGraphicsView):
         elif getattr(self, "_tiers", None) is not None:
             self._tier_at(x, y)
         elif self._rect_start is not None:
-            self.map_item.preview = m.project.rect_cells(*self._rect_start, x, y, m.palette.pattern())
+            self.map_item.preview = m.project.rect_cells(*self._rect_start, x, y, m.palette.rect_pattern())
             self.map_item.update()
 
     @guarded
@@ -1233,7 +1266,7 @@ class Canvas(QtWidgets.QGraphicsView):
                 m.record_tiers(st["changes"])
         elif self._rect_start is not None:
             x, y = self.tile_at(e.pos())
-            cells = m.project.rect_cells(*self._rect_start, x, y, m.palette.pattern())
+            cells = m.project.rect_cells(*self._rect_start, x, y, m.palette.rect_pattern())
             self._rect_start = None
             self.map_item.preview = None
             m.paint(cells, "Rectangle")
@@ -1409,11 +1442,29 @@ class WorldMaker(QtWidgets.QWidget):
         self.tileset_label = QtWidgets.QLabel()
         b_ts = QtWidgets.QPushButton("Use a PNG tile sheet…"); b_ts.clicked.connect(self.load_tileset_dialog)
         b_st = QtWidgets.QPushButton("Use the starter tileset"); b_st.clicked.connect(lambda: self.use_tileset("starter"))
+        b_kp = QtWidgets.QPushButton("Use a Koopatlas tileset…"); b_kp.clicked.connect(self.load_koopatlas_tileset_dialog)
+        b_kp.setToolTip("A Koopuzzle tileset (.arc, with its objects) or a Newer-style tileset texture "
+                        "(Maps/Texture/<name>.bin.LZ). Its 24 px tiles are scaled to the World Maker's tiles.")
+        self.kp_sets = QtWidgets.QComboBox()
+        self.kp_sets.setToolTip("Tilesets of the Koopatlas mod folder you imported from (Maps/Texture)")
+        self.kp_sets.activated.connect(lambda i: i > 0 and self.use_tileset(self.kp_sets.itemData(i)))
         self.palette = Palette(self.tileset)
         sa = QtWidgets.QScrollArea(); sa.setWidget(self.palette); sa.setWidgetResizable(False)
         self.tile_name = QtWidgets.QLabel()
         self.palette.selectionChanged.connect(self._palette_changed)
-        ll.addWidget(self.tileset_label); ll.addWidget(sa, 1); ll.addWidget(self.tile_name); ll.addWidget(b_ts); ll.addWidget(b_st)
+        self.objects_list = QtWidgets.QListWidget()
+        self.objects_list.setViewMode(QtWidgets.QListView.IconMode)
+        self.objects_list.setIconSize(QtCore.QSize(64, 64))
+        self.objects_list.setResizeMode(QtWidgets.QListView.Adjust)
+        self.objects_list.setMaximumHeight(170)
+        self.objects_list.setToolTip("Koopatlas objects: pick one, then paint it with the Brush, or drag a Rectangle "
+                                     "to stretch it (its edges stay, its middle repeats)")
+        self.objects_list.currentRowChanged.connect(lambda k: self.palette.select_object(k if k >= 0 else None))
+        self.objects_label = QtWidgets.QLabel("Objects")
+        ll.addWidget(self.tileset_label); ll.addWidget(sa, 1); ll.addWidget(self.tile_name)
+        ll.addWidget(self.objects_label); ll.addWidget(self.objects_list)
+        ll.addWidget(b_ts); ll.addWidget(b_kp); ll.addWidget(self.kp_sets); ll.addWidget(b_st)
+        self.objects_list.setVisible(False); self.objects_label.setVisible(False)
         split.addWidget(left)
 
         self.canvas = Canvas(self)
@@ -1445,6 +1496,10 @@ class WorldMaker(QtWidgets.QWidget):
                                      "down at a slant, so a map drawn for a straight-down view (Koopatlas) looks squashed "
                                      "to about half its height; 2 brings circles, fences and trees back to their drawn "
                                      "shape. 1 = as drawn.")
+        self.tilt_spin = QtWidgets.QSpinBox(); self.tilt_spin.setRange(0, 80); self.tilt_spin.setSuffix(" deg")
+        self.tilt_spin.setToolTip("In game only: the map leans back this far towards the game's camera, so a painted map "
+                                  "(Koopatlas) is seen face-on, as in Newer: its cliffs and depth are in the painting. "
+                                  "58 faces Deluxe's map camera (not 60: at 60 a road 2 tiles across and 4 down would be an exact diagonal); 0 = lying flat.")
         self.w_spin = QtWidgets.QSpinBox(); self.w_spin.setRange(8, 512)
         self.h_spin = QtWidgets.QSpinBox(); self.h_spin.setRange(8, 512)
         apply_btn = QtWidgets.QPushButton("Apply"); apply_btn.clicked.connect(self._apply_map_settings)
@@ -1486,6 +1541,7 @@ class WorldMaker(QtWidgets.QWidget):
         mrow = QtWidgets.QHBoxLayout(); mrow.addWidget(b_model, 1); mrow.addWidget(self.b_editmodel); mrow.addWidget(self.b_nomodel)
         mf.addRow(self.model_label); mf.addRow(mrow)
         mf.addRow("Units per tile", self.tile_size_spin); mf.addRow("Front-to-back stretch", self.stretch_spin)
+        mf.addRow("Lean towards the camera", self.tilt_spin)
         mf.addRow("Width (tiles)", self.w_spin); mf.addRow("Height (tiles)", self.h_spin)
         mf.addRow(apply_btn)
         self.side_tabs = QtWidgets.QTabWidget()
@@ -1517,8 +1573,13 @@ class WorldMaker(QtWidgets.QWidget):
         self.side_tabs.addTab(page(mapbox, laybox), "Map")
         self.side_tabs.addTab(page(art_box), "Your art")
         self.side_tabs.addTab(page(scenery_box), "3D scenery")
+        from .terrainui import MakerHost, TerrainPanel
+        self.terrain_panel = TerrainPanel(MakerHost(self))
+        self._terrain_tab = self.side_tabs.addTab(page(self.terrain_panel), "Terrain")
+        self.side_tabs.currentChanged.connect(          # the terrain builder works in the 3D world
+            lambda i: self.views.setCurrentIndex(1) if i == self._terrain_tab else self.terrain_panel.leave())
         self.side_tabs.setToolTip("Map: name, size, ground and layers · Your art: your drawn map and moving images · "
-                                  "3D scenery: castles, houses and props")
+                                  "3D scenery: castles, houses and props · Terrain: build 3D islands (3D world)")
 
         self.sel_box = QtWidgets.QGroupBox("Point / path")
         sf = QtWidgets.QFormLayout(self.sel_box)
@@ -1568,6 +1629,14 @@ class WorldMaker(QtWidgets.QWidget):
         self.route_type_sel = _Pal(columns=6, icon=26)
         self.route_type_sel.activated.connect(self._route_type_changed)
         sf.addRow("Action", self.route_type_sel)
+        self.route_speed = QtWidgets.QDoubleSpinBox()
+        self.route_speed.setRange(project2d.SPEED_MIN, project2d.SPEED_MAX)
+        self.route_speed.setSingleStep(0.1); self.route_speed.setDecimals(2); self.route_speed.setSuffix(" x")
+        self.route_speed.setToolTip("How fast Mario moves on this path: 1.00 is normal, 2.00 twice as fast, 0.50 half "
+                                    "(Koopatlas's path speed). In game it needs the framework's map-speed hook; a plain "
+                                    "game moves at normal speed.")
+        self.route_speed.editingFinished.connect(lambda: self._sel_route(lambda r: self.set_route_speed(r, self.route_speed.value())))
+        sf.addRow("Speed", self.route_speed)
         self.route_btns = QtWidgets.QWidget()
         rb = QtWidgets.QHBoxLayout(self.route_btns); rb.setContentsMargins(0, 0, 0, 0)
         for text, fn, tip in (("Curve left", lambda: self._sel_route(lambda r: self.curve_route(r, -1)), "Bend this path into an arc"),
@@ -2087,29 +2156,33 @@ class WorldMaker(QtWidgets.QWidget):
         st.setJoinStyle(QtCore.Qt.RoundJoin)
         return st.createStroke(pp)
 
-    def render_image(self, with_nodes=True, moving=True):
-        """The map as a picture. moving False leaves out the images that move (the game export gives them quads of
-        their own, kdx.pictures.sticker_parts)."""
+    def render_image(self, with_nodes=True, moving=True, scale=1.0):
+        """The map as a picture (TILE x scale pixels a tile). moving False leaves out the images that move (the game
+        export gives them quads of their own, kdx.pictures.sticker_parts)."""
         p = self.project
-        img = QtGui.QImage(p.width * TILE, p.height * TILE, QtGui.QImage.Format_ARGB32_Premultiplied)
+        img = QtGui.QImage(int(round(p.width * TILE * scale)), int(round(p.height * TILE * scale)),
+                           QtGui.QImage.Format_ARGB32_Premultiplied)
         img.fill(QtGui.QColor(p.sea_colour or "#142030"))
         painter = QtGui.QPainter(img)
+        painter.scale(img.width() / float(p.width * TILE), img.height() / float(p.height * TILE))
         pic = self.picture_image()
         over = pic is not None and bool(p.picture.get("over"))
         if pic is not None and not over:
-            painter.drawImage(QtCore.QRectF(0, 0, img.width(), img.height()), pic)
+            painter.drawImage(QtCore.QRectF(0, 0, p.width * TILE, p.height * TILE), pic)   # painter units (scaled)
         mi = self.canvas.map_item
         for cy in range((p.height + CHUNK - 1) // CHUNK):
             for cx in range((p.width + CHUNK - 1) // CHUNK):
                 painter.drawPixmap(cx * CHUNK * TILE, cy * CHUNK * TILE, mi._chunk(cx, cy))
         if over:
-            painter.drawImage(QtCore.QRectF(0, 0, img.width(), img.height()), pic)
+            painter.drawImage(QtCore.QRectF(0, 0, p.width * TILE, p.height * TILE), pic)   # painter units (scaled)
         if p.road_colour:
             self.paint_roads(painter)
         from . import pictures
         painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
         for s in p.stickers:                                  # the first frame (animation: see the sticker panel)
             if not moving and (pictures.moves(s) or (s.get("reveal") and s["reveal"] in self._opened_paths())):
+                continue
+            if pictures.ends_hidden(s):                       # Newer's intro clouds: gone once the map is open
                 continue
             try:
                 pictures.draw(painter, s, TILE, 0.0)
@@ -2165,8 +2238,51 @@ class WorldMaker(QtWidgets.QWidget):
         self.project.tileset = ref
         self.palette.set_tileset(ts)
         self.tileset_label.setText("Tileset: %s (%d tiles)" % (ts.name, ts.count))
+        self._fill_objects()
+        if hasattr(self, "kp_sets") and self.kp_sets.count() == 0:
+            self._fill_kp_sets()
         if refresh and self.canvas.map_item:
             self.canvas.map_item.invalidate()
+
+    def _fill_objects(self):
+        if not hasattr(self, "objects_list"):
+            return
+        self.objects_list.blockSignals(True)
+        self.objects_list.clear()
+        for k in range(len(self.tileset.objects)):
+            _rows, w, h, _wrap = self.tileset.objects[k]
+            it = QtWidgets.QListWidgetItem(QtGui.QIcon(self.tileset.object_pixmap(k)), "%d" % (k + 1))
+            it.setToolTip("Object %d (%d x %d tiles)" % (k + 1, w, h))
+            self.objects_list.addItem(it)
+        self.objects_list.blockSignals(False)
+        on = bool(self.tileset.objects)
+        self.objects_list.setVisible(on)
+        self.objects_label.setVisible(on)
+
+    def _fill_kp_sets(self, game_dir=None):
+        from .tileset import koopatlas_textures
+        settings = self.host.settings if self.host else QtCore.QSettings()
+        game_dir = game_dir or settings.value("koopatlas_game", "") or ""
+        self.kp_sets.clear()
+        self.kp_sets.addItem("Koopatlas tilesets from the mod folder…")
+        try:
+            sets = koopatlas_textures(game_dir)
+        except OSError:
+            sets = []
+        for name, path in sets:
+            self.kp_sets.addItem(name, path)
+        self.kp_sets.setVisible(bool(sets))
+
+    def load_koopatlas_tileset_dialog(self):
+        from . import koopatlas
+        settings = self.host.settings if self.host else QtCore.QSettings()
+        start = koopatlas.game_maps_dir(settings.value("koopatlas_game", "") or "")
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Koopatlas tileset",
+            str(Path(start) / "Texture") if start else (settings.value("koopatlas_tilesets", "") or ""),
+            "Koopatlas tilesets (*.arc *.bin *.LZ);;All files (*)")
+        if path:
+            self.use_tileset(path)
 
     def load_tileset_dialog(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "PNG tile sheet (32×32 px tiles)", "", "Images (*.png)")
@@ -2186,6 +2302,7 @@ class WorldMaker(QtWidgets.QWidget):
         p = self.project
         self.name_edit.setText(p.name); self.world_spin.setValue(p.world); self.tile_size_spin.setValue(p.tile_size)
         self.stretch_spin.setValue(getattr(p, "depth_stretch", 1.0))
+        self.tilt_spin.setValue(int(round(getattr(p, "tilt", 0.0))))
         self._fill_slots(p.world, p.slot)
         self.link_check.setChecked(p.link_next)
         self._show_music(p.music)
@@ -2307,6 +2424,7 @@ class WorldMaker(QtWidgets.QWidget):
             game_dir = gdir.text().strip() or None
             if game_dir:
                 settings.setValue("koopatlas_game", game_dir)
+                self._fill_kp_sets(game_dir)
             if tilesets_dir:
                 settings.setValue("koopatlas_tilesets", tilesets_dir)
         else:
@@ -2384,13 +2502,15 @@ class WorldMaker(QtWidgets.QWidget):
         p = self.project
         old = (p.name, p.world, p.tile_size, p.width, p.height, [list(l.data) for l in p.layers],
                {k: dict(v, row=list(v["row"])) for k, v in p.nodes.items()}, p.variant, p.link_next,
-               list(p.heights) if p.heights is not None else None, p.depth_stretch)
+               list(p.heights) if p.heights is not None else None, p.depth_stretch, p.tilt)
         new_vals = (self.name_edit.text().strip() or "World", self.world_spin.value(), self.tile_size_spin.value(), self.w_spin.value(), self.h_spin.value(),
-                    (self.slot_box.currentData() or "")[2:], self.link_check.isChecked(), self.stretch_spin.value())
+                    (self.slot_box.currentData() or "")[2:], self.link_check.isChecked(), self.stretch_spin.value(),
+                    float(self.tilt_spin.value()))
 
         def do():
             p.name, p.world, p.tile_size, p.variant, p.link_next = new_vals[0], new_vals[1], new_vals[2], new_vals[5], new_vals[6]
             p.depth_stretch = new_vals[7]
+            p.tilt = new_vals[8]
             if (p.width, p.height) != (new_vals[3], new_vals[4]):
                 p.resize(new_vals[3], new_vals[4])
 
@@ -2398,6 +2518,7 @@ class WorldMaker(QtWidgets.QWidget):
             p.name, p.world, p.tile_size, p.width, p.height, p.variant, p.link_next = old[0], old[1], old[2], old[3], old[4], old[7], old[8]
             p.heights = list(old[9]) if old[9] is not None else None
             p.depth_stretch = old[10]
+            p.tilt = old[11]
             for lay, data in zip(p.layers, old[5]):
                 lay.data = list(data)
             p.nodes = {k: dict(v, row=list(v["row"])) for k, v in old[6].items()}
@@ -2477,6 +2598,8 @@ class WorldMaker(QtWidgets.QWidget):
                 ", %d faced inwards and were turned round" % model.flipped if model.flipped else ""))
         self.b_nomodel.setEnabled(p.model3d is not None)
         self.b_editmodel.setEnabled(p.model3d is not None and model is not None)
+        if hasattr(self, "terrain_panel"):
+            self.terrain_panel.sync()
         self.run_checks()
 
     # ---- 3D world: view, scenery objects ---------------------------------------------------------------------------
@@ -2515,6 +2638,25 @@ class WorldMaker(QtWidgets.QWidget):
             bar.addWidget(wdg)
         bar.addAction("Frame all", lambda: self.view3d.frame_all())
         v.addWidget(bar)
+        # the terrain builder's own row (kdx.terrainui; its settings are in the Terrain side tab)
+        tbar = QtWidgets.QToolBar()
+        tbar.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
+        tl = QtWidgets.QLabel("  Terrain builder: "); tl.setStyleSheet("font-weight: bold")
+        tbar.addWidget(tl)
+        for text, tip, fn in (
+                ("New island", "Start an island: click round it on the ground (3 points or more)",
+                 lambda: (self._show_terrain(), self.terrain_panel.new_island())),
+                ("Outline", "Edit the selected island's outline points", lambda: self._show_terrain("outline")),
+                ("Hills", "Click to add hills on the tops, drag to move them", lambda: self._show_terrain("hills")),
+                ("Ramps", "Ramps between levels", lambda: (self._show_terrain(), self.terrain_panel.new_ramp())),
+                ("Paths", "Draw a path on the terrain", lambda: (self._show_terrain(), self.terrain_panel.new_path())),
+                ("Done", "Stop editing: the view's clicks select and move again", lambda: self._show_terrain("off")),
+                ("Rebuild", "Build the islands again now (they build by themselves as you edit)",
+                 lambda: self.terrain_panel.build()),
+                ("Styles and settings…", "Open the Terrain tab: styles, height, grass edge, blend, sea, shadows",
+                 lambda: self._show_terrain())):
+            a = tbar.addAction(text, fn); a.setToolTip(tip)
+        v.addWidget(tbar)
         self.view3d = SceneView()
         from .editor3d import gizmo_options
         for wdg in gizmo_options(self.view3d, "maker_gizmo"):
@@ -2538,6 +2680,13 @@ class WorldMaker(QtWidgets.QWidget):
             sc.activated.connect(slot)
         self._items_version = {}
         return w
+
+    def _show_terrain(self, mode=None):
+        """The Terrain side tab and the 3D world in front (and an edit mode, if given)."""
+        self.views.setCurrentIndex(1)
+        self.side_tabs.setCurrentIndex(self._terrain_tab)
+        if mode is not None:
+            self.terrain_panel.set_mode(mode)
 
     def _set_mode3d(self, key):
         self.view3d.set_mode(key)
@@ -2752,6 +2901,16 @@ class WorldMaker(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Add a 3D object", str(e))
             return
         o = probe.objects[0]
+        # models from the web come in any units: a tiny or huge one is sized to about 4 tiles (Scale changes it)
+        try:
+            lo, hi = probe.object_model(0).bounds()
+            size = float(max(hi - lo))
+        except Exception:
+            size = 0.0
+        if size > 0 and (size < p.tile_size * 0.5 or size > max(p.width, p.height) * p.tile_size):
+            o["scale"] = round(p.tile_size * 4 / size, 4)
+            self.status("%s was %.2f units across; it is scaled ×%g to about 4 tiles (change it with Scale)."
+                        % (o["name"], size, o["scale"]))
         names = {x["name"] for x in p.objects}
         base, k = o["name"], 2
         while o["name"] in names:
@@ -3487,7 +3646,7 @@ class WorldMaker(QtWidgets.QWidget):
         for w in [self.id_edit] + list(self.cells.values()) + self.cam:
             w.setEnabled(bool(node))
         for w, on in ([(self.id_edit, node), (self.point_bar, node), (self.flag_pick, node), (self.cam_w, node),
-                       (self.adv_btn, node), (self.route_type_sel, route), (self.route_btns, route), (self.del_btn, bool(sel))]
+                       (self.adv_btn, node), (self.route_type_sel, route), (self.route_speed, route), (self.route_btns, route), (self.del_btn, bool(sel))]
                       + [(ed, node and adv) for ed in self.cells.values()]):
             lab = self.sel_form.labelForField(w)
             if lab is not None:
@@ -3531,6 +3690,8 @@ class WorldMaker(QtWidgets.QWidget):
                 i = self.route_type_sel.findData(r["type"])
                 self.route_type_sel.setCurrentIndex(i)
                 self.route_type_box.setCurrentIndex(self.route_type_box.findData(r["type"]))
+                self.route_speed.blockSignals(True); self.route_speed.setValue(float(r.get("speed", 1.0)))
+                self.route_speed.blockSignals(False)
                 self._show_action()
         else:
             self.sel_title.setText("Nothing selected")
@@ -3756,6 +3917,22 @@ class WorldMaker(QtWidgets.QWidget):
         from . import routeactions as RA
         self.undo.push(Command("%s: %s" % (rid, RA.action(new).label), lambda: setv(new), lambda: setv(old),
                                self._nodes_changed))
+
+    def set_route_speed(self, rid, v):
+        """A path's speed (1.0 normal). One undo step."""
+        r = next((r for r in self.project.routes if r["id"] == rid), None)
+        v = round(max(project2d.SPEED_MIN, min(project2d.SPEED_MAX, float(v))), 2)
+        if r is None or abs(float(r.get("speed", 1.0)) - v) < 1e-3:
+            return
+        old = float(r.get("speed", 1.0))
+
+        def setv(x):
+            q = next(q for q in self.project.routes if q["id"] == rid)
+            if abs(x - 1.0) < 1e-3:
+                q.pop("speed", None)
+            else:
+                q["speed"] = x
+        self.undo.push(Command("%s: speed %.2f" % (rid, v), lambda: setv(v), lambda: setv(old), self._nodes_changed))
 
     # ---- checks ------------------------------------------------------------------------------------------------------
     def run_checks(self):

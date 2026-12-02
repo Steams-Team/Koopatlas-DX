@@ -129,6 +129,23 @@ class GpuTexturedMesh:
         GL.glDeleteVertexArrays(1, [self.vao])
 
 
+class _ImageFile:
+    """A picture file as a texture for _upload_texture (an added object's or a retextured shape's image)."""
+
+    def __init__(self, path):
+        self.name = str(path)
+
+    def rgba(self):
+        img = QtGui.QImage(self.name)
+        if img.isNull():
+            raise ValueError("cannot read the image")
+        img = img.convertToFormat(QtGui.QImage.Format_RGBA8888)
+        ptr = img.constBits()
+        ptr.setsize(img.byteCount())
+        raw = np.frombuffer(bytes(ptr), np.uint8).reshape(img.height(), img.bytesPerLine())
+        return raw[:, :img.width() * 4].reshape(img.height(), img.width(), 4).copy()
+
+
 MODES = {"opaque": 0, "mask": 1, "translucent": 2}
 IDENT3 = np.identity(3, np.float32)
 
@@ -167,6 +184,8 @@ class Viewport(QtWidgets.QOpenGLWidget):
     routeMenu = QtCore.pyqtSignal(str, QtCore.QPoint)  # route id, global position (right click on a route)
     groundMenu = QtCore.pyqtSignal(tuple, QtCore.QPoint)  # world position under the mouse, global position (right click)
     pointMenu = QtCore.pyqtSignal(str, QtCore.QPoint)     # point id (right click on a point)
+    compassPick = QtCore.pyqtSignal(str, str, QtCore.QPoint)  # point id, direction (north/east/south/west), global pos
+    compassToggled = QtCore.pyqtSignal(bool)              # the stick-direction compass was shown / hidden
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -202,6 +221,9 @@ class Viewport(QtWidgets.QOpenGLWidget):
         self.place_handler = None        # set by the window's + Level / + Stop ...: called with the ground position
         self.place_label = ""
         self._ghost = None
+        self.compass = False             # the stick-direction compass on the selected point (J, or its chip)
+        self._compass_hits = []          # [(QRectF, direction or "toggle")] painted last frame
+        self._compass_hover = None
         self.setMouseTracking(True)
         self._drag_pos = None
         self._ready = False
@@ -218,6 +240,8 @@ class Viewport(QtWidgets.QOpenGLWidget):
         self.anim_timer = QtCore.QTimer(self)
         self.anim_timer.timeout.connect(self._anim_tick)
         self._rest_inv = {}             # model name -> (n_bones, 4, 4) inverse rest world matrices
+        self._edited_models = set()     # models drawn without some shapes (World models tab edits)
+        self.model_edit_problems = []
         self.ride = None                # ride-along preview: {"ride": kdx.ridealong.Ride, "dist", "speed", "reading"}
         self._rider = None              # Mario's position during a ride
         self.ride_timer = QtCore.QTimer(self)
@@ -363,7 +387,121 @@ class Viewport(QtWidgets.QOpenGLWidget):
             self._upload_textured()
         for name, err in self.scene.errors.items():
             self.statusMessage.emit("Model %s could not be drawn: %s" % (name, err))
+        self._edited_models = set()
+        self._apply_model_edits()
         self._build_markers()
+
+    # ---- the world's model edits (World models tab), drawn as they will be after export --------------------------
+    EDITS = "\x00edits"                                      # suffix of the mesh that holds a model's moved/added parts
+
+    def refresh_model_edits(self, shapes=None):
+        """Redraw after world.model_edits changed: shapes taken out are left out, moved or retextured shapes and added
+        objects are drawn where they will be in the game (kdx.worldedit.preview). shapes: worldedit.world_shapes(world)
+        when the caller has it (saves decoding them again)."""
+        self._edit_shapes = (self.world, shapes) if shapes is not None else None
+        if not self._ready or not self.world or not self.scene:
+            return
+        self.makeCurrent()
+        try:
+            if getattr(self, "_overlay", None):
+                self.end_preview_models()
+                self.makeCurrent()
+            self._apply_model_edits()
+        finally:
+            self.doneCurrent()
+        self.update()
+
+    def _apply_model_edits(self):
+        """(GL current) Put the world's own meshes back for the models edited before, then rebuild the edited ones."""
+        from . import worldedit
+        from .scene import Batch, mesh_arrays, textured_arrays
+        for name in list(self.meshes) + list(self.textured):
+            if name.endswith(self.EDITS):
+                for store in (self.meshes, self.textured):
+                    m = store.pop(name, None)
+                    if m is not None:
+                        m.delete()
+        for name in getattr(self, "_edited_models", set()):
+            for store in (self.meshes, self.textured):
+                m = store.pop(name, None)
+                if m is not None:
+                    m.delete()
+            self._rest_inv.pop(name, None)
+            if name in self.scene.meshes:
+                self.meshes[name] = GpuMesh(name, self.scene.meshes[name], len(self.scene.meshes[name]))
+            arrays = self.scene.textured(name) if self.show_textures else None
+            if arrays:
+                self.textured[name] = GpuTexturedMesh(name, *arrays)
+        self._edited_models = set()
+        self.model_edit_problems = []
+        edits = getattr(self.world, "model_edits", None)
+        if not worldedit.has_edits(edits):
+            return
+        try:
+            known = getattr(self, "_edit_shapes", None)
+            shapes = known[1] if known and known[0] is self.world else None
+            hide, extra, self.model_edit_problems = worldedit.preview(self.world, edits, shapes)
+        except Exception as e:                                # the edits stay; only their preview is missing
+            self.model_edit_problems = ["the model edits could not be shown: %s" % e]
+            return
+        models = {m.name: m for m in self.world.model.models}
+        for name, gone in hide.items():
+            model = models.get(name)
+            if model is None:
+                continue
+            keep = {s.name for s in model.shapes} - gone
+            for store in (self.meshes, self.textured):
+                m = store.pop(name, None)
+                if m is not None:
+                    m.delete()
+            self._rest_inv.pop(name, None)
+            self._edited_models.add(name)
+            if not keep:
+                continue
+            flat = mesh_arrays(model, keep)
+            if flat is not None:
+                self.meshes[name] = GpuMesh(name, flat, len(flat))
+            arrays = textured_arrays(model, keep) if self.show_textures else None
+            if arrays:
+                self.textured[name] = GpuTexturedMesh(name, *arrays)
+                for b in arrays[1]:
+                    self._texture_for_batch(b)
+        for name, parts in extra.items():
+            parts = [p for p in parts if len(p.positions)]
+            if not parts:
+                continue
+            data, flat, batches, first = [], [], [], 0
+            for p in parts:
+                n = len(p.positions)
+                col = np.tile(np.asarray(p.color[:3], np.float32), (n, 1))
+                data.append(np.hstack([p.positions, p.normals, np.ones((n, 3), np.float32) if p.texture else col,
+                                       p.uvs]).astype(np.float32))
+                flat.append(np.hstack([p.positions, p.normals, col]).astype(np.float32))
+                b = Batch(None, first, n)
+                b.material, b.albedo = "kdxedit_%d" % len(batches), (str(p.texture) if p.texture else None)
+                b.mode, b.cull = p.mode, ("none" if p.double_sided else "back")
+                batches.append(b)
+                first += n
+            key = name + self.EDITS
+            self.meshes[key] = GpuMesh(key, np.ascontiguousarray(np.vstack(flat)), first)
+            if self.show_textures:
+                self.textured[key] = GpuTexturedMesh(key, np.ascontiguousarray(np.vstack(data)), batches)
+                for b in batches:
+                    if b.albedo and b.albedo not in self.gl_textures:
+                        self.gl_textures[b.albedo] = self._upload_texture(_ImageFile(b.albedo))
+        for p in self.model_edit_problems:
+            self.statusMessage.emit("World models: %s" % p)
+
+    def _texture_for_batch(self, b):
+        textures = self.scene.textures()
+        if b.albedo and b.albedo not in self.gl_textures and b.albedo in textures:
+            self.gl_textures[b.albedo] = self._upload_texture(textures[b.albedo])
+        if is_shadow_decal(b, textures.get(b.albedo)):
+            b.shadow, b.mode = True, "translucent"
+
+    def _model_of(self, name):
+        """The world model a mesh belongs to (an edits mesh belongs to its model)."""
+        return name[:-len(self.EDITS)] if name.endswith(self.EDITS) else name
 
     def _upload_textured(self):
         """Textured vertex arrays for every model, and a GL texture for every albedo they use."""
@@ -584,6 +722,9 @@ class Viewport(QtWidgets.QOpenGLWidget):
             self.stop_ride()
             self.statusMessage.emit("Ride along stopped.")
             return
+        if e.key() == QtCore.Qt.Key_Escape and self.compass:
+            self.set_compass(False)
+            return
         super().keyPressEvent(e)
 
     def set_textures(self, on):
@@ -592,6 +733,7 @@ class Viewport(QtWidgets.QOpenGLWidget):
         if self._ready and self.world and on and not self.textured:
             self.makeCurrent()
             self._upload_textured()
+            self._apply_model_edits()
             self.doneCurrent()
         self.update()
 
@@ -706,7 +848,8 @@ class Viewport(QtWidgets.QOpenGLWidget):
         view = look_at(eye, self.target)
         proj = perspective(45.0, w / h, max(1.0, self.distance * 0.01), self.distance * 20 + 20000)
         dpr = self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else 1.0
-        self.game.draw(view, proj, (int(w * dpr), int(h * dpr)), self.hidden, self._pose_for,
+        self.game.draw(view, proj, (int(w * dpr), int(h * dpr)), set(self.hidden) | getattr(self, "_edited_models", set()),
+                       self._pose_for,
                        self._srt_for if self.anims else None, translucent)
 
     def install_shading_menu(self, view_menu=None):
@@ -810,13 +953,13 @@ class Viewport(QtWidgets.QOpenGLWidget):
         GL.glActiveTexture(GL.GL_TEXTURE0)
         game = self.game if self._game_active() else None
         for name, mesh in self.textured.items():
-            if name in self.hidden:
+            if self._model_of(name) in self.hidden:
                 continue
             GL.glBindVertexArray(mesh.vao)
             for b in mesh.batches:
                 if (b.mode == "translucent") != translucent:
                     continue
-                if game is not None and game.handles(name, b.material):
+                if game is not None and name not in self._edited_models and game.handles(name, b.material):
                     continue                                      # drawn with the game's shader
                 tid = self.gl_textures.get(b.albedo, 0)
                 GL.glUniform1i(loc_has, 1 if tid else 0)
@@ -925,7 +1068,7 @@ class Viewport(QtWidgets.QOpenGLWidget):
             GL.glUniformMatrix4fv(GL.glGetUniformLocation(self.mesh_prog, "mvp"), 1, GL.GL_TRUE, mvp)
             GL.glUniform1f(GL.glGetUniformLocation(self.mesh_prog, "alpha"), 1.0)
             for name, mesh in self.meshes.items():
-                if name in self.hidden:
+                if self._model_of(name) in self.hidden:
                     continue
                 GL.glBindVertexArray(mesh.vao)
                 GL.glDrawArrays(GL.GL_TRIANGLES, 0, mesh.count)
@@ -980,20 +1123,6 @@ class Viewport(QtWidgets.QOpenGLWidget):
             except (KeyError, ValueError, TypeError):
                 return None
         verts += warp_lines_3d(self.world.point_rows, pos_of, "W%d" % getattr(self.world, "number", 0))
-        sel_pos = self._marker_pos(self.selected) if self.selected else None
-        if sel_pos is not None:                          # stick compass of the selected point: one arrow per road
-            from . import directions
-            table = directions.compass(self.world, self.selected)
-            if sum(len(v) for v in table.values()) >= 2:
-                p = np.asarray(sel_pos, float) + np.array([0.0, 6.0, 0.0])
-                arm = max(110.0, width * 10)
-                for dname in directions.DIRS:
-                    vx, vz = directions.VECTORS[dname]
-                    n = len(table[dname])
-                    rgb = (1.0, 0.45, 0.1) if n > 1 else (0.35, 0.85, 1.0) if n == 1 else (0.45, 0.5, 0.58)
-                    q = p + np.array([vx, 0.0, vz]) * (arm if n else arm * 0.45)
-                    top += route_lines_3d(tuple(p), tuple(q), "道", width * (0.55 if n else 0.3), 1.0 if n else 0.5,
-                                          glow=rgb)
         verts += top                                     # highlighted routes drawn last, on top
         if not verts:
             return
@@ -1006,14 +1135,150 @@ class Viewport(QtWidgets.QOpenGLWidget):
     AXES = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
     AXIS_COLORS = ((0.95, 0.3, 0.3), (0.35, 0.9, 0.4), (0.35, 0.55, 1.0))
 
+    def px_len(self, o, px):
+        """The world length that covers px pixels on screen at position o (so handles keep one size at any zoom)."""
+        _mvp, eye = self.matrices()
+        depth = max(1.0, float(np.linalg.norm(np.asarray(o, np.float64) - eye)))
+        return depth * 2.0 * math.tan(math.radians(22.5)) * px / max(1, self.height())
+
     def gizmo(self):
-        """(origin, length) of the selected point's move arrows, or None."""
-        if not self.world or not self.selected or self.locked or self.pick_handler is not None:
+        """(origin, length) of the selected point's move arrows, or None (hidden while the compass is shown)."""
+        if not self.world or not self.selected or self.locked or self.pick_handler is not None or self.compass:
             return None
         o = self._marker_pos(self.selected)
         if o is None:
             return None
-        return np.asarray(o, np.float64), self.distance * 0.085
+        return np.asarray(o, np.float64), self.px_len(o, 95)
+
+    # ---- the stick-direction compass (J) -----------------------------------------------------------------------------
+    STICK = {"north": ("▲", "Up"), "east": ("▶", "Right"), "south": ("▼", "Down"), "west": ("◀", "Left")}
+
+    def set_compass(self, on):
+        on = bool(on)
+        if on != self.compass:
+            self.compass = on
+            self._compass_hover = None
+            self.compassToggled.emit(on)
+            self.update()
+
+    def compass_state(self):
+        """(point position, arm length, {direction: [route ids]}, roads) of the selected point, or None."""
+        if not self.world or not self.selected or self.selected not in self.world.point_ids:
+            return None
+        from . import directions
+        p = self._marker_pos(self.selected)
+        roads = directions.roads_at(self.world, self.selected) if p is not None else []
+        if not roads:
+            return None
+        return np.asarray(p, np.float64), self.px_len(p, 110), directions.compass(self.world, self.selected), roads
+
+    def compass_wanted(self):
+        """The chip that opens the compass shows on junctions (3+ roads) and on points whose roads clash."""
+        st = self.compass_state()
+        if st is None:
+            return False
+        _p, _a, table, roads = st
+        return len(roads) >= 3 or any(len(v) > 1 for k, v in table.items() if k)
+
+    def _draw_compass(self, mvp):
+        st = self.compass_state() if self.compass else None
+        if st is None:
+            return
+        from . import directions
+        from .routeui import thick_lines
+        p, arm, table, _roads = st
+        p = p + np.array([0.0, 4.0, 0.0])
+        rows = []
+        for k in range(36):                                  # the dial on the ground
+            a0, a1 = 2 * math.pi * k / 36, 2 * math.pi * (k + 1) / 36
+            r = arm * 0.22
+            rows += [(p[0] + r * math.cos(a0), p[1], p[2] + r * math.sin(a0), 0.85, 0.9, 1.0, 0.8),
+                     (p[0] + r * math.cos(a1), p[1], p[2] + r * math.sin(a1), 0.85, 0.9, 1.0, 0.8)]
+        hover = self._compass_hover
+        for dname in directions.DIRS:
+            vx, vz = directions.VECTORS[dname]
+            v = np.array([vx, 0.0, vz])
+            n = len(table[dname])
+            col = (1.0, 0.95, 0.4) if dname == hover else (1.0, 0.45, 0.1) if n > 1 else \
+                (0.35, 0.85, 1.0) if n == 1 else (0.55, 0.6, 0.68)
+            a = 1.0 if n or dname == hover else 0.7
+            s, t = p + v * arm * 0.22, p + v * arm
+            rows += [(*s, *col, a), (*t, *col, a)]
+            side = np.array([-vz, 0.0, vx])
+            for sd in (side, -side):
+                rows += [(*t, *col, a), (*(t - v * arm * 0.2 + sd * arm * 0.11), *col, a)]
+            if dname == hover:                               # the road(s) this direction takes, traced to the end
+                for rid in table[dname]:
+                    far = directions.far_end(self.world, self.selected, rid)
+                    q = self._marker_pos(far)
+                    if q is not None:
+                        rows += [(*p, *col, 0.9), (*(np.asarray(q, np.float64) + [0.0, 4.0, 0.0]), *col, 0.9)]
+        data = np.asarray(rows, np.float32)
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glUseProgram(self.line_prog)
+        self._upload_overlay(data, (3, 4))
+        thick_lines(self.line_prog, mvp, len(data), self.width(), self.height(), px=4)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+
+    def _compass_chips(self, mvp):
+        """[(x, y, text, colour, key)] of the compass labels (or the chip that opens it)."""
+        st = self.compass_state()
+        if st is None:
+            return []
+        from . import directions
+        p, arm, table, roads = st
+        if not self.compass:
+            if not self.compass_wanted() or self.pick_handler is not None or self.place_handler is not None:
+                return []
+            scr, ok = self.project([p], mvp)
+            clash = any(len(v) > 1 for k, v in table.items() if k)
+            return [(scr[0][0], scr[0][1] + 26, "✛ Stick directions (J)" + (" ⚠" if clash else ""),
+                     "#f97316" if clash else "#38bdf8", "toggle")] if ok[0] else []
+        out = []
+        for dname in directions.DIRS:
+            vx, vz = directions.VECTORS[dname]
+            scr, ok = self.project([p, p + np.array([vx, 0.0, vz]) * arm * 1.0], mvp)
+            if not ok.all():
+                continue
+            d = scr[1] - scr[0]
+            d = d / (np.linalg.norm(d) or 1.0)
+            x, y = scr[1] + d * 34
+            glyph, word = self.STICK[dname]
+            ids = table[dname]
+            text = "%s %s: %s" % (glyph, word, " + ".join(directions.far_end(self.world, self.selected, r) for r in ids)
+                                  if ids else "nothing")
+            col = "#fde047" if dname == self._compass_hover else "#f97316" if len(ids) > 1 else \
+                "#67e8f9" if ids else "#94a3b8"
+            out.append((float(x), float(y), text + (" ⚠" if len(ids) > 1 else ""), col, dname))
+        vert = table.get(None) or []
+        if vert:
+            scr, ok = self.project([p], mvp)
+            if ok[0]:
+                out.append((float(scr[0][0]), float(scr[0][1]) + 30, "↕ climb (walk on through): " + ", ".join(
+                    directions.far_end(self.world, self.selected, r) for r in vert), "#c4b5fd", None))
+        return out
+
+    def compass_hit(self, x, y):
+        for rect, key in self._compass_hits:
+            if key and rect.contains(QtCore.QPointF(x, y)):
+                return key
+        st = self.compass_state() if self.compass else None
+        if st is None:
+            return None
+        from . import directions
+        p, arm, _t, _r = st
+        for dname in directions.DIRS:                         # the arrow itself
+            vx, vz = directions.VECTORS[dname]
+            scr, ok = self.project([p + np.array([vx, 0.0, vz]) * arm * 0.22, p + np.array([vx, 0.0, vz]) * arm])
+            if not ok.all():
+                continue
+            (ax, ay), (bx, by) = scr
+            dx, dy = bx - ax, by - ay
+            L2 = dx * dx + dy * dy or 1e-9
+            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2))
+            if math.hypot(x - (ax + t * dx), y - (ay + t * dy)) < 10:
+                return dname
+        return None
 
     def camera_gizmo(self):
         """(origin, arm length) of the X/Y/Z arrows of the selected point's camera (where it looks: point + offset), or
@@ -1025,7 +1290,7 @@ class Viewport(QtWidgets.QOpenGLWidget):
         p = self._marker_pos(self.selected)
         if c is None or p is None:
             return None
-        L = self.distance * 0.07
+        L = self.px_len(c, 75)
         ca = getattr(self, "_cam_axis", None)
         lift = ca[3] if ca else (np.array([0.0, L * 1.8, 0.0]) if math.dist(c, p) < L * 1.3 else np.zeros(3))
         return np.asarray(c, np.float64) + lift, L
@@ -1102,6 +1367,7 @@ class Viewport(QtWidgets.QOpenGLWidget):
 
     def _draw_gizmo(self, mvp):
         self._draw_ghost(mvp)
+        self._draw_compass(mvp)
         cg = self.camera_gizmo()
         if cg is not None:                               # the camera marker's own arrows
             ca = getattr(self, "_cam_axis", None)
@@ -1143,7 +1409,7 @@ class Viewport(QtWidgets.QOpenGLWidget):
         GL.glDisable(GL.GL_DEPTH_TEST)
         GL.glUseProgram(self.line_prog)
         self._upload_overlay(data, (3, 4))
-        thick_lines(self.line_prog, mvp, len(data), self.width(), self.height(), px=3)
+        thick_lines(self.line_prog, mvp, len(data), self.width(), self.height(), px=4)
         GL.glEnable(GL.GL_DEPTH_TEST)
 
     def ground_at(self, x, y):
@@ -1242,6 +1508,7 @@ class Viewport(QtWidgets.QOpenGLWidget):
                     scr, ok = self.project([self._marker_pos(pid)], mvp)
                     if ok[0]:
                         self._point_badges.append((float(scr[0][0]), float(scr[0][1]), keys))
+        self._chips = self._compass_chips(mvp)
         mode = ("PICK a point" if self.pick_handler else ("points locked" if self.locked else "drag points to move them"))
         self._paint_text(labels, "%s · %d models · %d points · %d waypoints · %d routes" % (
             mode, len(self.meshes) - len(self.hidden & set(self.meshes)), len(self.world.point_ids),
@@ -1265,6 +1532,19 @@ class Viewport(QtWidgets.QOpenGLWidget):
             p.drawText(QtCore.QPointF(sx + 9, sy - 6), text)
             p.setPen(QtGui.QColor("#ff8adf" if sel else "#fff3c4"))
             p.drawText(QtCore.QPointF(sx + 8, sy - 7), text)
+        self._compass_hits = []
+        fm = QtGui.QFontMetricsF(p.font())
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        for cx, cy, text, col, key in getattr(self, "_chips", []):   # compass labels: pills you can click
+            wd, ht = fm.horizontalAdvance(text) + 16, fm.height() + 8
+            r = QtCore.QRectF(cx - wd / 2, cy - ht / 2, wd, ht)
+            p.setPen(QtGui.QPen(QtGui.QColor(col), 1.5))
+            p.setBrush(QtGui.QColor(15, 23, 42, 215))
+            p.drawRoundedRect(r, ht / 2, ht / 2)
+            p.setPen(QtGui.QColor(col))
+            p.drawText(r, QtCore.Qt.AlignCenter, text)
+            self._compass_hits.append((r, key))
+        p.setBrush(QtCore.Qt.NoBrush)
         p.setPen(QtGui.QColor("#cfe3ff"))
         p.drawText(QtCore.QPointF(10, 18), status)
         p.end()
@@ -1318,6 +1598,8 @@ class Viewport(QtWidgets.QOpenGLWidget):
         self._candidate = None
         if e.button() != QtCore.Qt.LeftButton or not self.world:
             return
+        if self.pick_handler is None and self.compass_hit(e.x(), e.y()):
+            return                                       # a compass arrow or label: acted on at release
         cam_axis = None
         if self.pick_handler is None and not self.locked and not self.pick(e.x(), e.y()):
             ca, cd = self._gizmo_hit(e.x(), e.y(), 9, self.camera_gizmo(), True) if self.camera_gizmo() else (None, 99)
@@ -1359,8 +1641,11 @@ class Viewport(QtWidgets.QOpenGLWidget):
         if self._mouse is None:
             hov = self._gizmo_hit(e.x(), e.y())
             chov = self._cam_gizmo_hit(e.x(), e.y())
-            if hov != getattr(self, "_axis_hover", None) or chov != getattr(self, "_cam_hover", None):
-                self._axis_hover, self._cam_hover = hov, chov
+            comp = self.compass_hit(e.x(), e.y())
+            comp = comp if comp != "toggle" else None
+            if hov != getattr(self, "_axis_hover", None) or chov != getattr(self, "_cam_hover", None) or \
+                    comp != self._compass_hover:
+                self._axis_hover, self._cam_hover, self._compass_hover = hov, chov, comp
                 self.update()
             return
         if getattr(self, "_axis_drag", None) and e.buttons() & QtCore.Qt.LeftButton:
@@ -1474,7 +1759,12 @@ class Viewport(QtWidgets.QOpenGLWidget):
         elif self._press and e.button() == QtCore.Qt.LeftButton and abs(e.x() - self._press[0]) + abs(e.y() - self._press[1]) < 5:
             hit = self.pick(e.x(), e.y())
             rid = None if (hit or self.pick_handler is not None) else self.pick_route(e.x(), e.y())
-            if self.place_handler is not None and not hit:
+            comp = self.compass_hit(e.x(), e.y()) if self.pick_handler is None else None
+            if comp == "toggle":
+                self.set_compass(True)
+            elif comp:
+                self.compassPick.emit(self.selected, comp, e.globalPos())
+            elif self.place_handler is not None and not hit:
                 g = self.ground_at(e.x(), e.y())
                 if g is not None:
                     self.place_handler(g)

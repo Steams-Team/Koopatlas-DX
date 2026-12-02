@@ -82,13 +82,27 @@ ENEMY_FLAGS = {
     "W2a": ("W2EnemyA", "W2EnemyB", "W2EnemyC"),
     "W3": ("W3EnemyA", "W3EnemyB"),
     "W4": ("W4EnemyA", "W4EnemyB", "W4EnemyC", "W4EnemyD"),
-    "W5b": ("W5bEnemy1", "W5bEnemy2", "W5bEnemy3"),
+    # W5b's three Boos (CourseSelectW5Teresa::create, 0x6020E460) each start on a flag picked by the save's progress
+    # byte (+0x822) from tables at 0x60AF4A30/50/70: Boo 1 W5bEnemy1/3/7/5, Boo 2 2/6/4/4, Boo 3 5/7/3/1. With only
+    # 1-3 an advanced save read a null point (all ten Newer worlds, 2026-12-01): all seven are needed.
+    # ... and they wander round the point flagged W5Teresa (calcWalkTarget_ 0x60210A38 via 0x601DA918, Param2
+    # 0x10000000, no null check; W5bDemo / W5bPreDemo are only yes/no checks of a point, 0x601DA8A8 / 0x601DA8E0)
+    "W5b": ("W5bEnemy1", "W5bEnemy2", "W5bEnemy3", "W5bEnemy4", "W5bEnemy5", "W5bEnemy6", "W5bEnemy7", "W5Teresa"),
     "W7": ("ChorobonA", "ChorobonB", "ChorobonC"),
 }
 # Map Yoshis: the companion manager (0x60C8AEF0) puts each map Yoshi on the point carrying its flag (0x601B5FD8, flag
 # from 0x601C38F0). With no such point the Yoshi keeps the player's own point, and when the player next walks onto it
 # the "Yoshi joins" event (sequence 116, or 115 later; requested by 0x601D2928) waits forever at step 324: the map is
 # frozen. Seen with a GDB stub on Ryujinx (custom W1, 2026-10-27); vanilla has one Yoshi spot on each of these maps.
+# Map scenery the game finds by a table-C flag (+0x460) with no null check. W3's four water spouts: each frame
+# 0x60218EB0 asks 0x601DA98C for the point flagged KanketsusenA/B/D/E (table 0x60AF2464: 64/128/256/512, map W3 only)
+# and reads the result; with no such point it reads a null pointer (all ten Newer worlds, 2026-12-01, PC 0x60183054).
+# Hidden placeholders have no route, so the spouts never block a path (RouteMgr::checkMovable).
+# Airship points: the course disc (cobCourse, 0x60178CF0) loads its ring model only for W5A0 / W7A0, but turns the ring
+# on for any W?A? point whose level was lost (0x603F69FC >= 2), then 0x6017A3E0 reads the null model (Newer W1A0, dying
+# in the airship, 2026-12-01). Such a point also gets no disc of its own.
+AIRSHIP_POINTS = {"W5A0", "W7A0"}
+SCENERY_FLAGS = {"W3": ("KanketsusenA", "KanketsusenB", "KanketsusenD", "KanketsusenE")}
 COMPANION_FLAGS = {"W1": ("balloon1",), "W3": ("balloon2",), "W4": ("bubble1",), "W6a": ("bubble2",)}
 
 # Bones that place the world in the shared 3D space (0x6019F2F0 / 0x601A02F8): every map keeps them. W3 is the anchor;
@@ -116,6 +130,8 @@ def required_names(slot):
     flags.update({f: "%s's map Yoshi waits on the point flagged %s (0x601B5FD8); without one it sits on the player's "
                      "point and the map freezes when the player walks back there (event 116)" % (slot, f)
                   for f in COMPANION_FLAGS.get(slot, ())})
+    flags.update({f: "%s's water spout sits on the point flagged %s (0x601DA98C); without one the game reads a null "
+                     "point every frame" % (slot, f) for f in SCENERY_FLAGS.get(slot, ())})
     return REQUIRED_POINTS.get(slot, {}), flags
 
 
@@ -562,6 +578,62 @@ def map_paths(point_rows, route_rows):
 # pair (slots 0/1, by height) only when both the x and the z offset are under 3 units, i.e. the route is vertical;
 # otherwise north/south when |dx| < 3 or |dx| < |dz|, else east/west. A point keeps one neighbour per direction, so a second route leaving it the same way replaces the first
 # (in test 4 the castle's link to the tower was lost to the walk to World 2). No vanilla map has such a clash.
+def link_slots(route_ids, positions):
+    """{point: [6 neighbours or None]}: the links calcConnect_ (0x601A3C64) builds, route by route (see slot_losses)."""
+    slots = {}
+    for rid in route_ids:
+        ends = route_ends(rid)
+        if not ends or ends[0] not in positions or ends[1] not in positions:
+            continue
+        a, b = ends
+        pa, pb = positions[a], positions[b]
+        dx, dz = pa[0] - pb[0], pa[2] - pb[2]
+        if abs(dx) >= 3 or abs(dz) >= 3:
+            if abs(dx) < 3 or (abs(dz) >= 3 and abs(dx) < abs(dz)):
+                sets = ((a, 3, b), (b, 2, a)) if dz > 0 else ((a, 2, b), (b, 3, a))
+            else:
+                sets = ((a, 4, b), (b, 5, a)) if dx > 0 else ((b, 4, a), (a, 5, b))
+        else:
+            sets = ((b, 1, a), (a, 0, b)) if pa[1] - pb[1] <= 0 else ((a, 1, b), (b, 0, a))
+        for p, s, q in sets:
+            slots.setdefault(p, [None] * 6)[s] = q
+    return slots
+
+
+def cooligan_walk(point_rows, route_ids, positions):
+    """World 4's Cooligan path as the game walks it at load (0x601B0B88), or a sentence saying why it cannot: from the
+    last point flagged W4EnemyD to its link in slot 2, along W4Circle points (never straight back), until the start
+    is a neighbour again. A missing slot-2 link is a null read (crash); a circle that never comes back hangs."""
+    flags = {r[1]: split(r[2]) for r in point_rows if len(r) > 2}
+    starts = [p for p, f in flags.items() if "W4EnemyD" in f]
+    if not starts:
+        return []
+    slots = link_slots(route_ids, positions)
+    start = starts[-1]
+    nxt = slots.get(start, [None] * 6)[2]
+    if nxt is None:
+        return "%s (W4EnemyD) has no link on its +z side (slot 2): the game reads a null point." % start
+    walk, here, k = [start, nxt], nxt, 0
+    for _ in range(600):
+        q = slots.get(here, [None] * 6)[k]
+        if q is None:
+            k = (k + 1) % 6
+            continue
+        if "W4Circle" in flags.get(q, ()):
+            if q == walk[-2]:
+                k = (k + 1) % 6
+                continue
+            walk.append(q)
+            here = q
+        if here == walk[1]:
+            k = (k + 1) % 6
+            continue
+        if q == walk[0]:
+            return walk
+        k = (k + 1) % 6
+    return "The W4Circle points from %s never lead back to it: the game would loop for ever." % start
+
+
 def heading(a, b):
     """Compass direction of b seen from a (positions x, y, z), or None for the up/down pair."""
     dx, dz = b[0] - a[0], b[2] - a[2]
@@ -717,6 +789,9 @@ def path_problems(path_list, bones=None):
                 errs.append("%s is on two paths (%s and %s); a point can be on one path's walk only. Make it a stop "
                             "(F point) where the paths meet, or split the route." % (p, owner[p], path))
             owner.setdefault(p, path)
+    if bones and path_list and bones[-1][:1] in ("F", "K") and any(w and w[-1] == bones[-1] for _p, w in path_list):
+        errs.append("Path walk ends the model's bone list (%s is the last bone): the game reads the bone after it "
+                    "(0x60182E04) and crashes. Re-export so a non-F/K bone follows it." % bones[-1])
     return errs
 
 
@@ -856,6 +931,10 @@ def check(point_rows, route_rows, point_bytes, route_bytes, bones, world_number,
             for n in split(r[col]):
                 if n not in names:
                     W("%s: opens node %s, not a point of this map (another world's?)." % (where, n))
+        if name[0] == "W" and name[2:3] == "A" and name not in AIRSHIP_POINTS:
+            E("%s: airship point names work only as %s: once its level is lost the course disc (0x60178CF0) "
+              "shows a ring model it loads only for those names, so the game crashes. Use a level name." % (
+                  where, " / ".join(sorted(AIRSHIP_POINTS))))
         if point_class(name) in (3, 4):
             ci = course_index(name)
             if ci >= MAX_COURSES:
@@ -954,6 +1033,9 @@ def check(point_rows, route_rows, point_bytes, route_bytes, bones, world_number,
                 for path in (paths(r[col]) if len(r) > col else []):
                     if path not in registered and path_segments(path, adj) is not None:
                         E("Path %s (opened by %s) has no path bone, so the game cannot open it." % (path, r[1]))
+        for m in path_problems(path_list, list(bone_order))[-1:]:
+            if m.startswith("Path walk ends"):
+                E(m)
         if path_list:
             lost = unwalkable(route_rows, path_list)
             if lost:

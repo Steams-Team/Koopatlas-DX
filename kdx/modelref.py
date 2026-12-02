@@ -67,12 +67,24 @@ def scale3(ref):
     return [float(s)] * 3 if isinstance(s, (int, float)) else [float(c) for c in s]
 
 
-def matrix(ref):
-    """Model space -> world: translate(position or offset) * rotate * scale."""
+def placement(ref):
+    """translate(position or offset) * rotate * scale, without the reference's "origin"."""
     pos = ref.get("position", ref.get("offset", [0.0, 0.0, 0.0]))
     m = euler_matrix(ref.get("rotation", [0.0, 0.0, 0.0]))
     m[:3, :3] = m[:3, :3] @ np.diag(scale3(ref))
     m[:3, 3] = [float(c) for c in pos]
+    return m
+
+
+def matrix(ref):
+    """Model space -> world: translate(position or offset) * rotate * scale * translate(-origin). "origin" (optional) is
+    the point of the model file that stands at the position, e.g. the bottom centre of its bounds (a replaced shape's
+    model placed where the shape stood, whatever the file's own origin)."""
+    m = placement(ref)
+    if ref.get("origin") is not None:
+        t = np.identity(4)
+        t[:3, 3] = [-float(c) for c in ref["origin"]]
+        m = m @ t
     return m
 
 

@@ -153,3 +153,22 @@ def centred(model, ground=None):
 def save(model, path):
     """COLLADA with the textures next to it (PNG)."""
     return model3d.save_dae(model, Path(path))
+
+
+def course_ring(romfs_model_dir):
+    """A COLLADA of World 1's own level ring (material mtCourseRing, one ring, foot at the origin), made once from the
+    game's CS_W1 and kept in Koopatlas DX's cache. None when the game's World 1 is not there."""
+    from .diagnostics import LOG_DIR
+    out = LOG_DIR / "cache" / "course_ring" / "course_ring.dae"
+    if out.exists():
+        return out
+    src = Path(romfs_model_dir) / "CS_W1.Nin_NX_NVN.szs"
+    if not src.exists():
+        return None
+    from .world import World
+    parts = native_parts(World(src), models={"CS_W1_World"}, materials={"mtCourseRing"})
+    if not parts:
+        return None
+    ring, _base = centred(pieces(parts)[0])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    return Path(save(ring, out))

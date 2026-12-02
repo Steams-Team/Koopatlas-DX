@@ -4,6 +4,8 @@ kdx/tileset.py - tile sheets for the World Maker.
 The starter tileset is original art drawn by code (no Nintendo graphics): ground, water and hazards, a full set of path
 pieces, cliffs and bridges, and decorations with transparent backgrounds (for a Decoration layer on top of the ground).
 Any PNG sheet can be used as well: tiles are read left to right, top to bottom.
+Koopatlas tilesets work too: a Koopuzzle archive (.arc: 512 tiles of 24 px plus its objects) or a Newer-style game
+texture (Maps/Texture/<name>.bin or .bin.LZ, tiles only). Their tiles are scaled to the World Maker's tile size.
 """
 from __future__ import annotations
 
@@ -47,6 +49,7 @@ class Tileset:
         self.names = names or ["Tile %d" % i for i in range(self.count)]
         self.categories = categories or ["Tiles"] * self.count
         self.source = source
+        self.objects = []                       # Koopatlas objects: (rows of tile indexes, width, height, wrap)
         self._cache = {}
 
     def rect(self, i):
@@ -68,6 +71,52 @@ class Tileset:
         return cls(Path(path).stem, img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied), tile_px, source=str(path))
 
     @classmethod
+    def from_koopatlas(cls, path, tile_px=TILE):
+        """A Koopatlas tileset (.arc with objects) or a Newer game texture (.bin / .bin.LZ) as a 32 x 16 tile sheet."""
+        from . import koopatlas
+        p = Path(path)
+        objects = []
+        if p.suffix.lower() == ".arc":
+            tiles, objects = koopatlas.load_tileset(p)
+        else:
+            tex = koopatlas.load_texture_file(p)
+            if tex is None:
+                raise ValueError("%s is not a Koopatlas tileset texture." % p.name)
+            tiles = [tex.copy(2 + (i % 32) * 28, 2 + (i // 32) * 28, 24, 24) for i in range(512)]
+        img = QtGui.QImage(32 * tile_px, 16 * tile_px, QtGui.QImage.Format_ARGB32_Premultiplied)
+        img.fill(QtCore.Qt.transparent)
+        pt = QtGui.QPainter(img)
+        pt.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        for i, t in enumerate(tiles[:512]):
+            pt.drawImage(QtCore.QRectF((i % 32) * tile_px, (i // 32) * tile_px, tile_px, tile_px), t)
+        pt.end()
+        name = p.name.split(".")[0]
+        cats = ["Tiles"] * 512
+        for k, (rows, _w, _h, _wrap) in enumerate(objects):
+            for row in rows:
+                for t in row:
+                    if 0 <= t < 512 and cats[t] == "Tiles":
+                        cats[t] = "Object %d" % (k + 1)
+        ts = cls("%s (Koopatlas%s)" % (name, ", %d objects" % len(objects) if objects else ""), img, tile_px,
+                 categories=cats, source=str(p))
+        ts.objects = objects
+        return ts
+
+    def object_pixmap(self, k, cell=16):
+        """A small picture of object k at its own size."""
+        rows, w, h, _wrap = self.objects[k]
+        pm = QtGui.QPixmap(max(1, w) * cell, max(1, h) * cell)
+        pm.fill(QtCore.Qt.transparent)
+        pt = QtGui.QPainter(pm)
+        pt.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        for r, row in enumerate(rows):
+            for c, t in enumerate(row):
+                if 0 <= t < self.count:
+                    pt.drawImage(QtCore.QRectF(c * cell, r * cell, cell, cell), self.image, QtCore.QRectF(self.rect(t)))
+        pt.end()
+        return pm
+
+    @classmethod
     def starter(cls):
         return cls("Starter (original art)", _draw_starter(), TILE, STARTER_NAMES, STARTER_CATEGORIES, "starter")
 
@@ -75,7 +124,24 @@ class Tileset:
 def load(ref, tile_px=TILE):
     if not ref or ref == "starter":
         return Tileset.starter()
+    low = str(ref).lower()
+    if low.endswith((".arc", ".bin", ".lz")):
+        return Tileset.from_koopatlas(ref, tile_px)
     return Tileset.from_png(ref, tile_px)
+
+
+def koopatlas_textures(game_dir):
+    """[(name, path)] of the tileset textures in a Newer-style mod folder (Maps/Texture), sorted by name."""
+    from . import koopatlas
+    maps = koopatlas.game_maps_dir(game_dir)
+    if not maps:
+        return []
+    out = {}
+    for f in sorted((Path(maps) / "Texture").iterdir()):
+        n = f.name
+        if n.lower().endswith((".bin.lz", ".bin")):
+            out.setdefault(n.split(".")[0], str(f))
+    return sorted(out.items(), key=lambda kv: kv[0].lower())
 
 
 # --------------------------------------------------------------------------------------------- drawing the starter set

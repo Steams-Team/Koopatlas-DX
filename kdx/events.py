@@ -154,9 +154,11 @@ def terrain_shapes(world):
 def added_objects(world):
     """[(name, file, (min xyz), (max xyz))] of the objects added to the world from DAE/FBX/OBJ (model_edits "add"):
     they are merged into the ground model on export, so they can get an appear animation too."""
-    from . import modelref
+    from . import modelref, worldedit
     out = []
     for ref in (getattr(world, "model_edits", None) or {}).get("add", []):
+        if ref.get("model") and worldedit.target_model(world, ref) != worldedit.terrain_model_name(world):
+            continue                       # a replacement written into another model (not the ground) has no own shapes here
         try:
             m = modelref.build(ref, None)
             P = np.concatenate([p.positions for p in m.parts if len(p.positions)])
@@ -204,7 +206,7 @@ def pending_preview(world):
         from . import worldedit
         if edits.get("add"):
             replace.add(worldedit.terrain_model_name(world))
-        replace |= {r[0] for r in edits.get("remove", [])}
+        replace |= {r[0] for r in worldedit.removed_keys(edits)}
         replace |= {k.split("/", 1)[0] for k in (edits.get("shapes") or {})}
     out = {"bfres": bf, "anims": anim.Animations.load_bytes(data), "replace": sorted(replace)}
     _PENDING.clear()

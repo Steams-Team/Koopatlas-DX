@@ -25,7 +25,7 @@ PLAN = [
     ("W8a", "KoopaPlanet", None, "Koopa Planet"),
     ("W8b", "KoopaPlanetUnd", 8, "Koopa Core"),
     ("W9a", "Goldwood", None, "Goldwood Forest"),
-    ("W9b", "Bonus", None, "Special World"),
+    ("W9b", "WSEL", None, "World Select"),          # Newer's hub: its pipes lead to every world (newer style Fw pipes)
 ]
 # Newer maps or parts with no Deluxe archive left (the course-select cache 0x6016A300 loads exactly twelve).
 LEFT_OUT = [
@@ -36,7 +36,7 @@ LEFT_OUT = [
     ("CrystalCaverns", None, "Crystal Caves", "secret world D"),
     ("SkyCity", None, "Himmelstadt", "secret world C"),
     ("Special", None, "SPECIAL", "the bonus world 10"),
-    ("WSEL", None, "World select", "Newer's hub of pipes to every world; Deluxe joins its worlds on one 3D map"),
+    ("Bonus", None, "Special World", "its slot (W9b) holds Newer's world-select hub, whose pipes reach every world"),
 ]
 
 
@@ -48,15 +48,83 @@ def port_one(slot, kp_map, region, name, kpmap_dir, game_dir, romfs_root, out_di
     folder = Path(out_dir) / ("%s %s" % (slot, name.replace("'", "")))
     rom = Path(romfs_root) if romfs_root else None
     exists = (lambda f: (rom / f).exists()) if rom else None
+    house = castle = None
     p, rep = koopatlas.import_map(Path(kpmap_dir) / (kp_map + ".kpmap"), folder, world=world, fit_slots=fit_slots,
-                                  course_exists=exists, game_dir=game_dir, region=region, name=name)
+                                  course_exists=exists, game_dir=game_dir, region=region, name=name,
+                                  house_model=None, castle_model=None)   # Newer's own art only (no Deluxe models)
     p.variant = variant
     p.name = name
+    if rom:
+        swapped = secret_standins(p, rom)
+        if swapped:
+            rep["summary"].append("Stand-in courses with a secret goal for levels whose secret exit opens a path: %s." %
+                                  ", ".join("%s %s" % (q, f[len("Course/"):-len(".sarc")]) for q, f in swapped))
     if slot not in rules.SLOTS:
         raise ValueError("%s is not a Deluxe world archive" % slot)
     target = folder / ("%s.kdxmap" % name.replace("'", "").replace(" ", "_"))
     p.save(str(target))
     return p, rep, target
+
+
+def secret_standins(p, rom):
+    """Give every level that plays a stand-in course (node "course_from") and whose secret exit opens something a
+    Deluxe course that has a secret goal: the same world's courses first, then the nearest worlds', ones no other point
+    plays first. W1's Switch Shift Grove (W108) played Deluxe 1-3, which has none, so its path down the cliff to the
+    Yellow Switch Palace could never open (2026-12-01). Returns [(point, new course file)]."""
+    from . import rules
+    rom = Path(rom)
+    cache = {}
+
+    def secret(f):
+        if f not in cache:
+            try:
+                cache[f] = bool(rules.level_goals(rom / f)["secret"])
+            except Exception:
+                cache[f] = False
+        return cache[f]
+    used = {n.get("course_from") for n in p.nodes.values() if n.get("course_from")}
+    out = []
+    for q, n in sorted(p.nodes.items()):
+        f = n.get("course_from")
+        row = list(n.get("row", [])) + [""] * 9
+        if not f or not (row[6] or row[7]) or secret(f):
+            continue
+        w = int(q[1]) if q[1:2].isdigit() else 1
+        pool = ["Course/%d-%d.sarc" % (w2, i) for w2 in sorted(range(1, 10), key=lambda x: (abs(x - w), x))
+                for i in range(1, 13)]
+        pick = next((c for c in pool if c not in used and (rom / c).exists() and secret(c)), None) or             next((c for c in pool if (rom / c).exists() and secret(c)), None)
+        if pick:
+            n["course_from"] = pick
+            used.add(pick)
+            out.append((q, pick))
+    return out
+
+
+def template_castle(rom, slot, folder):
+    """The castle of the world archive a port replaces, as a model file for a scenery object: {"path", "centre" (x, lowest
+    y, z of the shapes in the game's world), "width", "front" (from the centre to the front)}, or None. Vanilla castles are
+    shapes of the world's ground model (World 1: castle__mtObject, castle__mtObjectBase)."""
+    import numpy as np
+    from . import worldedit
+    from .world import World
+    arc = Path(rom) / "Model" / ("CS_%s.Nin_NX_NVN.szs" % slot)
+    if not arc.exists():
+        return None
+    try:
+        w = World(arc)
+        shapes = worldedit.world_shapes(w)
+    except Exception:
+        return None
+    picks = [(m, s, p) for m, s, _mat, p in shapes if s.lower().startswith("castle")]
+    if not picks:
+        return None
+    P = np.concatenate([np.asarray(p.positions) for _m, _s, p in picks])
+    lo, hi = P.min(axis=0), P.max(axis=0)
+    folder.mkdir(parents=True, exist_ok=True)
+    out = folder / ("castle_%s.dae" % slot)
+    worldedit.export_dae(w, sorted({m for m, _s, _p in picks}), str(out), shapes={(m, s) for m, s, _p in picks})
+    return {"path": str(out), "centre": [float((lo[0] + hi[0]) / 2), float(lo[1]), float((lo[2] + hi[2]) / 2)],
+            "width": float(hi[0] - lo[0]), "front": float(hi[2] - (lo[2] + hi[2]) / 2)}
 
 
 def port_all(kpmap_dir, game_dir, romfs_root, out_dir, mod_root=None, only=None, log=print):
@@ -68,8 +136,12 @@ def port_all(kpmap_dir, game_dir, romfs_root, out_dir, mod_root=None, only=None,
         if only and slot not in only:
             continue
         p, rep, target = port_one(slot, kp_map, region, name, kpmap_dir, game_dir, romfs_root, out_dir)
+        # Newer's worlds join only through their pipes (as in Newer): no vanilla walk from a castle on to the next
+        # world, and so no junctions (W2J0...) and hidden roads in the next world's map. With them Mario could walk
+        # from World 2 back to World 1 through the void (2026-12-01).
+        p.link_next = False
         ported.append((slot, name, kp_map, p, rep, target))
-    link_notes = link_worlds([(slot, p) for slot, _n, _m, p, _r, _t in ported], romfs_root)
+    link_notes = add_pipes([(slot, kp_map, p) for slot, _n, kp_map, p, _r, _t in ported])
     for note in link_notes:
         log(note)
     # the two maps of a world (W5a/W5b, W8a/W8b, W9a/W9b) are planned together by the slot hook
@@ -93,13 +165,128 @@ def port_all(kpmap_dir, game_dir, romfs_root, out_dir, mod_root=None, only=None,
                "points": len(p.point_rows(p.game_nodes()[0])), "routes": len(p.routes), "unpacked": None,
                "archive": None, "slots": {"%d%s" % (c, " secret" if sc else ""): v for (w, c, sc), v in plan.items()
                                           if w == p.world}}
-        if mod_root and not chk.errors:
-            row.update(export_one(target, romfs_root, mod_root))
+        if mod_root and not chk.errors:          # first pass: as sharp as the archive's own size allows
+            row.update(export_one(target, romfs_root, mod_root, texture_limit=FIRST_PASS_TEXTURES))
         log("%s %s: %d points, %d routes, %d errors%s" % (slot, name, row["points"], row["routes"], len(row["errors"]),
                                                            (", %.2f MB unpacked" % (row["unpacked"] / 1e6))
                                                            if row["unpacked"] else ""))
         out.append(row)
+    if mod_root:
+        rebalance_textures(out, romfs_root, mod_root, log)
+        total = sum(r["unpacked"] or 0 for r in out)
+        log("World archives together: %.1f MB unpacked (the twelve vanilla ones: 128.4 MB; 131.8 MB is known to boot)."
+            % (total / 1e6))
     return out, plan
+
+
+def add_pipes(ported):
+    """Newer's map changes become the framework's pipes (newer map style, source/code/framework/map_pipes.cpp).
+
+    Every ported map gets the newer style (hidden point Fy02). A Koopatlas map change names the target map and the
+    target node's mapID (foreignID); when both ends are on ported maps they become one pipe Fw<hh>: the map-change node
+    itself is renamed Fw<hh>, so a walk that reaches it goes in at once, as in Newer (the framework takes any number of
+    routes on a pipe end and leaves Mario standing on the partner). A start point (W?M0) keeps its name and gets the
+    pipe one tile off it instead (_pipe_end). Returns notes."""
+    ends = {}                                                    # (kp map, mapID) -> (slot, project, point, change)
+    for slot, kp_map, p in ported:
+        p.map_style = "newer"
+        for q, n in p.nodes.items():
+            ch = n.get("kp_change")
+            if ch and ch[2] is not None:
+                ends.setdefault((kp_map, ch[2]), (slot, p, q, ch))
+    notes, done, number = [], set(), 0
+    for (kp_map, mid), (slot, p, q, ch) in sorted(ends.items(), key=lambda e: (e[1][0], e[1][2])):
+        dest, foreign, _ = ch                    # (q may be renamed already, as the far end of an earlier pipe)
+        other = ends.get((dest, foreign))
+        key = frozenset([(kp_map, mid), (dest, foreign)])
+        if key in done:
+            continue
+        done.add(key)
+        if other is not None and other[1] is p:
+            notes.append("%s: %s and %s join two places of one map: a pipe needs two maps (one name each)." % (slot, q, other[2]))
+            continue
+        if other is None:
+            notes.append("%s: %s leads to %s, which is not ported: no pipe." % (slot, q, dest))
+            continue
+        if number > 0xFF:
+            notes.append("%s: no pipe number left for %s." % (slot, q))
+            continue
+        pid = "Fw%02x" % number
+        other = other[:3]
+        made = [_pipe_end(s_, p_, q_, pid) for s_, p_, q_ in ((slot, p, q), other)]
+        if all(made):
+            number += 1
+            while number % 16 >= 10:                 # a path's end names must end in a digit (0x60181FC0)
+                number += 1
+            notes.append("Pipe %s: %s %s <-> %s %s." % (pid, slot, q, other[0], other[2]))
+        else:
+            for (s_, p_, q_), ok in zip(((slot, p, q), other), made):
+                if ok and q_ not in p_.nodes:        # renamed: give the point its name back
+                    p_.rename_node(pid, q_)
+                    p_.nodes[q_].pop("note", None)
+                elif ok:
+                    p_.remove_node(pid)
+            notes.append("%s: no free side next to %s or %s %s for pipe %s." % (slot, q, other[0], other[2], pid))
+    from . import koopatlas
+    for slot, _m, p in ported:      # two roads leaving a point the same way (W5a's F116: south twice); link_worlds used
+        bends = koopatlas.fix_directions(p)          # to fix these on the maps it gave junctions
+        if bends:
+            notes.append("%s: %d bends so no two roads leave a point the same way." % (slot, bends))
+    return notes
+
+
+def _pipe_end(slot, p, q, pid):
+    """Make point q pipe end `pid`: a plain stop is renamed; anything else (the start) gets pid one tile off it, on a
+    compass side q has no route on. True if done."""
+    from . import rules
+    n = p.nodes[q]
+    if q[:1] == "F" and n.get("kind") == "stop":
+        p.rename_node(q, pid)
+        p.nodes[pid]["note"] = "Pipe to the other %s" % pid
+        return True
+    used = set()
+    for r in p.routes:
+        a, b = rules.route_ends(r["id"])
+        o = b if a == q else a if b == q else None
+        if o in p.nodes:
+            dx, dy = p.nodes[o]["x"] - n["x"], p.nodes[o]["y"] - n["y"]
+            used.add((1 if dx > 0 else -1, 0) if abs(dx) >= abs(dy) else (0, 1 if dy > 0 else -1))
+    W_, H_ = float(p.width), float(p.height)
+    for d in ((0, 1), (1, 0), (-1, 0), (0, -1)):
+        x, y = n["x"] + d[0], n["y"] + d[1]
+        if d in used or not (0 <= x <= W_ and 0 <= y <= H_):
+            continue
+        if any(abs(m["x"] - x) < 0.5 and abs(m["y"] - y) < 0.5 for m in p.nodes.values()):
+            continue
+        p.add_node("stop", x, y, pid)
+        p.add_route(pid, q)
+        p.nodes[pid]["note"] = "Pipe to the other %s" % pid
+        return True
+    return False
+
+
+def rebalance_textures(rows, romfs_root, mod_root, log=print):
+    """Second pass: the ported worlds share one texture budget, TEX_SHARE of their vanilla worlds' textures (the GPU
+    memory the game keeps for the twelve, F0343). When the first pass (every ground at its picture's own size) used
+    more, every ground texture is scaled by the same factor, so each world gives up the same share of sharpness."""
+    from . import export2d, romfs
+    root = romfs.normalize(str(romfs_root))
+    tmpl = dict(romfs.worlds(root))
+    done = [r for r in rows if r.get("archive")]
+    budget = int(sum(export2d.texture_bytes(tmpl[r["slot"]]) for r in done) * TEX_SHARE)
+    for _ in range(3):
+        used = {r["slot"]: export2d.texture_bytes(r["archive"]) for r in done}
+        total = sum(used.values())
+        log("Textures of the ported worlds: %.1f MB of a %.1f MB budget." % (total / 1e6, budget / 1e6))
+        if total <= budget:
+            return
+        ground = {r["slot"]: export2d.texture_bytes(r["archive"], "kdx_terrain") for r in done}
+        f = (budget * 0.995 - (total - sum(ground.values()))) / float(sum(ground.values()))
+        for r in done:
+            limit = int(used[r["slot"]] - ground[r["slot"]] * (1.0 - f))
+            r.update(export_one(r["project"], romfs_root, mod_root, texture_limit=limit))
+            log("%s: %s" % (r["slot"], next((x for x in r.get("export_summary", []) if "Ground texture" in x),
+                                            "ground texture at full size")))
 
 
 def link_worlds(ported, romfs_root):
@@ -217,10 +404,57 @@ def link_worlds(ported, romfs_root):
     return notes
 
 
-def export_one(kdxmap, romfs_root, mod_root):
+PORT_SHARE = 0.97     # of the vanilla archive's unpacked size: a full port stays under the game's cache
+TEX_SHARE = 0.93      # of the vanilla archive's texture bytes ...
+TEX_FLOOR = 3_500_000  # ... but at least this: the ten budgets add up to 55.4 MB of the vanilla 58.6 MB
+FIRST_PASS_TEXTURES = 32_000_000   # a full port's first pass: no texture limit of its own (rebalance_textures shares)
+PORT_FLOOR = 12_000_000   # but at least this (W6a/W7/W8b are 8-9 MB). What must fit is the twelve together: under the
+                          # vanilla 128.4 MB (134.2 MB crashed, 131.8 booted); port_all logs the total. With the hidden
+                          # models' textures stubbed (2026-12-01) the full port came to about 100 MB.
+
+
+# How the game places the worlds (F0241, 0x601A02F8): W3's GrandCentral bone is the origin, and each neighbour is moved
+# so its connectW<k> bone meets the same bone of the world it hangs from: (parent, child, bone). W5b also has a
+# connectW5b; W8b and W9b have none (the game puts a world's second map +20000 on X).
+WORLD_LINKS = [("W3", "W9a", "connectW9"), ("W3", "W4", "connectW4"), ("W4", "W5a", "connectW5"),
+               ("W5a", "W6a", "connectW6"), ("W6a", "W7", "connectW7"), ("W7", "W8a", "connectW8"),
+               ("W3", "W2a", "connectW3"), ("W2a", "W1", "connectW2"), ("W5a", "W5b", "connectW5b")]
+REGION_ORDER = ["W3", "W2a", "W1", "W4", "W5a", "W6a", "W7", "W8a", "W9a"]
+REGION = 40000.0          # units between two worlds' regions (on Z; second maps sit +20000 on X)
+SECOND_MAP = 20000.0
+
+
+def world_places(romfs_root):
+    return _world_places(str(romfs_root))
+
+
+@__import__("functools").lru_cache(maxsize=4)
+def _world_places(romfs_root):
+    """{slot: {link bone: (x, y, z)}}: link bones that put every world of a full port in a region of its own, REGION
+    apart on Z. The Newer maps start at their corner and are far larger than the vanilla worlds, so with the vanilla
+    bones they lay over each other: one world's ground, clouds and actors showed inside another (2026-12-01). The parent
+    side of each link keeps its vanilla bone; the child's is set so the game's own alignment lands it in its region."""
+    from . import romfs
+    from .world import World
+    tmpl = {wid: World(p) for wid, p in romfs.worlds(romfs.normalize(str(romfs_root)))}
+    gc = tmpl["W3"].position("GrandCentral")
+    origin = {"W3": tuple(-c for c in gc)}
+    for k, slot in enumerate(REGION_ORDER):
+        origin[slot] = (origin["W3"][0], origin["W3"][1], origin["W3"][2] + REGION * k)
+    origin["W5b"] = (origin["W5a"][0] + SECOND_MAP, origin["W5a"][1], origin["W5a"][2])
+    places = {}
+    for parent, child, bone in WORLD_LINKS:
+        if parent in tmpl and child in tmpl and tmpl[parent].has_bone(bone) and tmpl[child].has_bone(bone):
+            pv = tmpl[parent].position(bone)
+            places.setdefault(child, {})[bone] = tuple(pv[i] + origin[parent][i] - origin[child][i] for i in range(3))
+    return places
+
+
+def export_one(kdxmap, romfs_root, mod_root, texture_limit=None, places=None):
     """Export a ported World Maker map into mod_root. Returns {unpacked, archive, export_errors, export_warnings}."""
     from . import export2d, romfs
     from .maker2d import WorldMaker
+    from .tileset import TILE
     root = romfs.normalize(str(romfs_root))
     model_dir = romfs.model_dir(root)
     mk = WorldMaker()
@@ -231,12 +465,26 @@ def export_one(kdxmap, romfs_root, mod_root):
     notes = []
     for attempt in range(4):
         try:
-            written, rep = export2d.export_world(mk.project, mk.render_image(with_nodes=False, moving=False), template,
-                                                 Path(mod_root), model_dir)
+            # the twelve world archives share one cache the size of the vanilla ones: a ported world may not outgrow
+            # the archive it replaces (all ten at 13 MB left no room for CS_W9b, and the game read a null file)
+            limit = min(export2d.WORLD_SIZE_SAFE, max(PORT_FLOOR, int(export2d.unpacked_size(template) * PORT_SHARE)))
+            # ... and the twelve worlds' textures share the GPU memory the game keeps for the vanilla ones (58.6 MB for
+            # these ten): 69.9 MB of ported textures pushed the boot particle shaders past its end (F0343)
+            tlimit = texture_limit or max(TEX_FLOOR, int(export2d.texture_bytes(template) * TEX_SHARE))
+            pic = mk.picture_image()                     # baked at the picture's own resolution (no resampling)
+            scale = pic.width() / float(mk.project.width * TILE) if pic is not None else 1.0
+            # drop_decorations: the template's optional vanilla scenery (ocean, quicksand, Peach's castle walls...) is
+            # drawn by the game even with its bones hidden, so it stood about in the Newer maps (2026-12-01)
+            written, rep = export2d.export_world(mk.project, mk.render_image(with_nodes=False, moving=False, scale=scale), template,
+                                                 Path(mod_root), model_dir, size_limit=limit, texture_limit=tlimit,
+                                                 drop_decorations=True,
+                                                 link_bones=(places if places is not None else world_places(romfs_root)).get(slot),
+                                                 clear_models=["CS_%s_CloudBG" % slot])
             break
         except export2d.ExportError as e:
             fix = castle_side_fix(mk.project, str(e), attempt)
-            if not fix and "has no free direction" in str(e) and mk.project.link_next:
+            castle = "W%dC0" % mk.project.world
+            if not fix and mk.project.link_next and ("has no free direction" in str(e) or castle in str(e) or attempt == 3):
                 mk.project.link_next = False             # every side of the castle has a road (W6a)
                 fix = ("the castle has a road on every side, so the vanilla walk on to the next world was left out "
                        "(Castle leads on unticked); free one side of the castle in the World Maker to get it back")

@@ -144,19 +144,53 @@ def pose(sticker, frames, delays, t_ms):
 PERIODS = {"bob": 2.0, "sway": 2.5, "spin": 4.0, "drift": 12.0, "pulse": 1.5}   # seconds at speed 1, as in pose()
 FPS = 60
 MAX_CELL, MAX_ATLAS = 256, 512      # px: a frame, and a GIF's frame sheet (RGBA8: 1 MB at most per image)
+# A tilted map (Project.tilted) leans back 58 degrees to face the game's camera, so a vertical LIFT of 1 is only half a
+# unit off the ground: whole pictures lost the depth test to the map some frames and blinked (W1's palms). There the
+# images move towards the camera along its line of sight instead (Deluxe's map camera looks down about 30 degrees):
+# nothing shifts on screen, and VIEW_LIFT units are VIEW_LIFT units of depth.
+VIEW_PITCH = 30.0
+VIEW_LIFT = 6.0       # world units towards the camera: moving pictures (path art takes half)
+VIEW_STEP = 3.0       # ... and between overlapping images
+
+
+def lift_offset(project, layer=0, base=None):
+    """(dy, dz) world units that lift a picture off the ground at its overlap layer: straight up by LIFT on a flat or
+    hilly map, along the camera's line of sight on a tilted one."""
+    if float(getattr(project, "tilt_deg", 0.0) or 0.0):
+        t = (VIEW_LIFT if base is None else base) + layer * VIEW_STEP
+        p = math.radians(VIEW_PITCH)
+        return t * math.sin(p), t * math.cos(p)
+    return (LIFT if base is None else base / VIEW_LIFT * LIFT) + layer * LAYER_STEP, 0.0
+
+
 LIFT = 1.0                          # world units above the ground (no z-fighting with the map picture)
 PX_PER_TILE = 24                    # texture pixels per map tile for a moving image (sharper than the map picture)
 MAX_FRAMES = 24                     # frames of one GIF in the game (each is a quad and three bones)
 
 
 def moves(sticker):
-    """Whether a sticker moves (in the game it then becomes its own animated quads)."""
+    """Whether a sticker moves (in the game it then becomes its own animated quads). "quad": a still picture that
+    must be its own quad too, to stay above the moving ones under it (Newer's castle over its trees)."""
+    if sticker.get("quad"):
+        return not ends_hidden(sticker)
     a = sticker.get("anim", "none")
     if a == "frames":
         return len(load_frames(sticker["path"], sticker.get("strip", 1))[0]) > 1
     if a == "keys":
         return any(track_cycle(t) for t in sticker.get("tracks", []))
     return a in PERIODS
+
+
+def ends_hidden(sticker):
+    """Whether a keyframed sticker is gone for good once its play-once keys end (Newer's intro clouds fade 100 -> 0
+    as the map opens): the game map leaves it out (ports made before 2026-12-02 kept them as still quads)."""
+    if sticker.get("anim") != "keys":
+        return False
+    tracks = sticker.get("tracks", [])
+    if any(track_cycle(t) for t in tracks):
+        return False
+    fade = [t for t in tracks if t[3] == "Opacity" and t[0] == "Contiguous"]
+    return bool(fade) and float(fade[-1][5]) <= 1.0
 
 
 def period_frames(sticker):
@@ -329,6 +363,31 @@ def quad_layers(project):
     return layer
 
 
+CUT_GRID = 40     # a moving picture is cut into 40 rows of 40 cells, one quad per run of visible cells and the fully clear ones are left out: the game's depth passes
+                  # (ambient occlusion, fog) see a whole quad even where its picture is clear, which showed as light
+                  # see-through panels round every flower, bush and tree on the raised ground (2026-11-29)
+
+
+def alpha_cells(img, n=CUT_GRID):
+    """[[bool] * n] * n: which cells of a QImage hold any visible pixel (alpha > 16), rows top to bottom."""
+    import numpy as np
+    from PyQt5 import QtGui
+    im = img.convertToFormat(QtGui.QImage.Format_ARGB32)
+    w, h = im.width(), im.height()
+    ptr = im.constBits()
+    ptr.setsize(im.byteCount())
+    a = np.frombuffer(bytes(ptr), np.uint8).reshape(h, im.bytesPerLine() // 4, 4)[:, :w, 3]
+    out = []
+    for j in range(n):
+        row = []
+        for i in range(n):
+            y0, y1 = j * h // n, max(j * h // n + 1, (j + 1) * h // n)
+            x0, x1 = i * w // n, max(i * w // n + 1, (i + 1) * w // n)
+            row.append(bool((a[y0:y1, x0:x1] > 16).any()))
+        out.append(row)
+    return out
+
+
 def sticker_parts(project, folder):
     """The moving stickers of a project as quads for the game: (objmodel Parts, items, loop length in frames) where
     every item is {"object", "pivot", "curves"} (one per bone; a GIF has one per frame)."""
@@ -344,7 +403,8 @@ def sticker_parts(project, folder):
     need = {}
     for s in moving:
         k = (s["path"], int(s.get("strip", 1)), s.get("anim") == "frames")
-        need[k] = max(need.get(k, 0), max(float(s.get("w", 3.0)), float(s.get("h") or 0)) * PX_PER_TILE)
+        ky = float(getattr(project, "stretch_factor", 1.0) or 1.0)
+        need[k] = max(need.get(k, 0), max(float(s.get("w", 3.0)), float(s.get("h") or 0) / ky) * PX_PER_TILE)
     sheets = {}
     for si, s in enumerate(moving):
         frames, delays = load_frames(s["path"], s.get("strip", 1))
@@ -367,21 +427,74 @@ def sticker_parts(project, folder):
         top = max(project.height_at(min(max(x, 0.0), project.width - 1e-3), min(max(y, 0.0), project.height - 1e-3))
                   for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1), (s["x"], s["y"]))) + LIFT \
             + layers.get(id(s), 0) * LAYER_STEP
-        pivot = [s["x"] * ts, top, s["y"] * ts]
+        dz = max(project.shift_at(min(max(x, 0.0), project.width), min(max(y, 0.0), project.height))
+                 for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1), (s["x"], s["y"])))   # moves with the walls
+        pivot = [s["x"] * ts, top, (s["y"] + dz) * ts]
         ca, sa = math.cos(math.radians(s.get("angle", 0.0))), math.sin(math.radians(s.get("angle", 0.0)))
         corners = [((s["x"] + (u - s["x"]) * ca - (v - s["y"]) * sa) * ts, top,
-                    (s["y"] + (u - s["x"]) * sa + (v - s["y"]) * ca) * ts)
+                    (s["y"] + dz + (u - s["x"]) * sa + (v - s["y"]) * ca) * ts)
                    for u, v in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        frames_used = frames if play else frames[:1]
         for k, (u0, v0, u1, v1) in enumerate(uvs):
             P, N, U = [], [], []
-            _quad(P, N, U, *corners, (0.0, 1.0, 0.0), [(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+            keep = alpha_cells(frames_used[min(k, len(frames_used) - 1)], CUT_GRID)
+            c0, c1, c2, c3 = [np.asarray(c, np.float64) for c in corners]
+            if project.heights is not None and any(project.heights):
+                # raised ground: the picture lies on the ground like the painting it is, every vertex at the ground's
+                # height and place there (one height for the whole quad floated it over the lower ground)
+                pc = [((s["x"] + (u - s["x"]) * ca - (v - s["y"]) * sa), (s["y"] + (u - s["x"]) * sa + (v - s["y"]) * ca))
+                      for u, v in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+                lift, lz = lift_offset(project, layers.get(id(s), 0))
+
+                def at(a, b, pc=pc, lift=lift, lz=lz):
+                    qx = pc[0][0] * (1 - a) * (1 - b) + pc[1][0] * a * (1 - b) + pc[2][0] * a * b + pc[3][0] * (1 - a) * b
+                    qy = pc[0][1] * (1 - a) * (1 - b) + pc[1][1] * a * (1 - b) + pc[2][1] * a * b + pc[3][1] * (1 - a) * b
+                    cx, cy = min(max(qx, 0.0), project.width), min(max(qy, 0.0), project.height)
+                    return (qx * ts, project.height_at(cx, cy) + lift, (qy + project.shift_at(cx, cy)) * ts + lz)
+            else:
+                at = lambda a, b: tuple(c0 * (1 - a) * (1 - b) + c1 * a * (1 - b) + c2 * a * b + c3 * (1 - a) * b)
+            uv = lambda a, b: (u0 + (u1 - u0) * a, v0 + (v1 - v0) * b)
+            g = CUT_GRID
+            for j in range(g):                           # one quad per run of visible cells in a row
+                i = 0
+                while i < g:
+                    if not keep[j][i]:
+                        i += 1
+                        continue
+                    i1 = i
+                    while i1 < g and keep[j][i1]:
+                        i1 += 1
+                    a0, a1, b0, b1 = i / g, i1 / g, j / g, (j + 1) / g
+                    _quad(P, N, U, at(a0, b0), at(a1, b0), at(a1, b1), at(a0, b1), (0.0, 1.0, 0.0),
+                          [uv(a0, b0), uv(a1, b0), uv(a1, b1), uv(a0, b1)])
+                    i = i1
+            if not P:
+                continue
             obj = "kdxs%02df%02d" % (si, k)
             f = lambda a: np.asarray(a, np.float32)
             part = Part(obj + "/img", f(P), f(N), f(U), str(sheet), (1.0, 1.0, 1.0), "mask", False)
             part.wrap = ("clamp", "clamp")
+            part.picture = True                          # half see-through art is blended (export2d.model_parts)
             parts.append(part)
             curves = frame_curves(k, delays, L) if play else motion_curves(s, L, ts, (w, h))
-            items.append({"object": obj, "pivot": pivot, "curves": curves})
+            tilt = float(getattr(project, "tilt_deg", 0.0) or 0.0)
+            pv = list(pivot)
+            if project.heights is not None and any(project.heights):
+                cx_, cy_ = min(max(s["x"], 0.0), project.width), min(max(s["y"], 0.0), project.height)
+                dy_, dz_ = lift_offset(project, layers.get(id(s), 0))
+                pv[1] = project.height_at(cx_, cy_) + dy_
+                pv[2] = (s["y"] + project.shift_at(cx_, cy_)) * ts + dz_
+            if tilt:                                     # moves and scales along the leaning map, not under it
+                cb, sb = math.cos(math.radians(tilt)), math.sin(math.radians(tilt))
+                extra = []
+                for cv in curves:
+                    if cv["channel"] == "tz":
+                        extra.append(dict(cv, channel="ty", values=[-v * sb for v in cv["values"]]))
+                        cv["values"] = [v * cb for v in cv["values"]]
+                    elif cv["channel"] == "sz":
+                        extra.append(dict(cv, channel="sy"))
+                curves = curves + extra
+            items.append({"object": obj, "pivot": pv, "curves": curves})
     return parts, items, L
 
 
@@ -486,11 +599,13 @@ def reveal_parts(project, folder, opened=None):
         boxes = [sticker_box(s) for s in ss]
         x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
         x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
-        px = min(float(REVEAL_PX), 2048.0 / max(1e-6, x1 - x0), 2048.0 / max(1e-6, y1 - y0))
-        img = QtGui.QImage(max(1, int((x1 - x0) * px)), max(1, int((y1 - y0) * px)), QtGui.QImage.Format_ARGB32)
+        ky = float(getattr(project, "stretch_factor", 1.0) or 1.0)   # a stretched map: the art keeps its own pixels
+        px = min(float(REVEAL_PX), 2048.0 / max(1e-6, x1 - x0), 2048.0 * ky / max(1e-6, y1 - y0))
+        img = QtGui.QImage(max(1, int((x1 - x0) * px)), max(1, int((y1 - y0) * px / ky)), QtGui.QImage.Format_ARGB32)
         img.fill(0)
         pt = QtGui.QPainter(img)
         pt.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        pt.scale(1.0, 1.0 / ky)
         pt.translate(-x0 * px, -y0 * px)
         for s in ss:
             draw(pt, s, px, 0.0)
@@ -521,6 +636,14 @@ def reveal_parts(project, folder, opened=None):
         else:
             part.uvs2 = np.tile(np.asarray(REVEAL_FADE[0], np.float32), (len(P), 1))
         part.mask_offset = REVEAL_FADE[1]
+        if getattr(project, "cliff_shift", None) is not None:      # path art lies on the (leaning) ground
+            pos = np.array(part.positions, np.float32)
+            lift, lz = lift_offset(project, max(layers.get(id(q), 0) for q in ss), VIEW_LIFT * 0.5)
+            for q in pos:
+                gx_, gy_ = min(max(q[0] / ts, 0.0), project.width), min(max(q[2] / ts, 0.0), project.height)
+                q[1] = project.height_at(gx_, gy_) + lift
+                q[2] += project.shift_at(gx_, gy_) * ts + lz
+            part.positions = pos
         parts.append(part)
     return parts
 
