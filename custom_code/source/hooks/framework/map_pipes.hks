@@ -1,0 +1,65 @@
+@ code/framework/map_pipes.cpp. Newer-style pipes (points Fw<hh> on maps marked Fy02): a pipe is
+@ a link point whose other end is the point with the same name on another map. Ledger F0349.
+
+@ CourseSelectRouteLib::checkLinkFlag(MapPos const&): does the walk go on to another map here.
+@ Entry `push {r4, r5, r11, lr}` is position-independent.
+MapPipes_checkLinkFlag:
+  type: hook
+  address: 0x001D9D84
+  symbol: ModBase::mapPipes::checkLinkFlag(int const*)
+  trampoline: ModBase::mapPipes::checkLinkFlag_orig(int const*)
+
+@ CourseSelectRouteLib::getNextSceneInfo(MapPos const&, MapPos*): the point Mario comes out at
+@ (scene change cut 70, 0x601CD574). Entry `push {r4-r10, lr}` is position-independent.
+MapPipes_nextSceneInfo:
+  type: hook
+  address: 0x001E0E04
+  symbol: ModBase::mapPipes::nextSceneInfo(int const*, int*)
+  trampoline: ModBase::mapPipes::nextSceneInfo_orig(int const*, int*)
+
+@ The trip's animation: into the pipe, the scene change, out of the other end (map_pipes.cpp 1-4).
+@ Every entry below is a position-independent push.
+
+@ 1. CourseSelectPlayer::checkChangeStateAtArrived_: a walk ended. On an open pipe: InDokan.
+MapPipes_arrived:
+  type: hook
+  address: 0x001D42EC
+  symbol: ModBase::mapPipes::arrived(unsigned char*)
+  trampoline: ModBase::mapPipes::arrived_orig(unsigned char*)
+
+@ 2. WaitWarpMenu init (orders the pipe menu, event 75). On a pipe: event 34/35 instead.
+MapPipes_waitMenuInit:
+  type: hook
+  address: 0x001C9630
+  symbol: ModBase::mapPipes::waitMenuInit(unsigned char*)
+  trampoline: ModBase::mapPipes::waitMenuInit_orig(unsigned char*)
+
+@ 3. Scene change cut 70 (moves Mario to getNextSceneInfo's point). After a pipe: OutDokan there.
+MapPipes_sceneCut:
+  type: hook
+  address: 0x001CD574
+  symbol: ModBase::mapPipes::sceneCut(unsigned char*, int)
+  trampoline: ModBase::mapPipes::sceneCut_orig(unsigned char*, int)
+
+@ 4. sub_601E1000(out, pos): where the pipe states aim (a dokan point's position + 60). A newer
+@ pipe: the point's own position.
+MapPipes_pipeTop:
+  type: hook
+  address: 0x001E1000
+  symbol: ModBase::mapPipes::pipeTop(float*, int const*)
+  trampoline: ModBase::mapPipes::pipeTop_orig(float*, int const*)
+
+@ 3b. sub_601E04F4(pos, out): the point's only neighbour (1), else 0. Cut 70 walks Mario to it; a
+@ newer pipe with several routes answers its first neighbour.
+MapPipes_landing:
+  type: hook
+  address: 0x001E04F4
+  symbol: ModBase::mapPipes::landing(int const*, int*)
+  trampoline: ModBase::mapPipes::landing_orig(int const*, int*)
+
+@ 5. OutDokan execute: on a newer pipe Mario stands once he is up, instead of walking on.
+MapPipes_outExec:
+  type: hook
+  address: 0x001C9B80
+  symbol: ModBase::mapPipes::outExec(unsigned char*)
+  trampoline: ModBase::mapPipes::outExec_orig(unsigned char*)

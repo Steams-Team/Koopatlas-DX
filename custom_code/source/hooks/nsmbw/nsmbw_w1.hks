@@ -1,0 +1,25 @@
+@ NSMBW World 1 port (patches/nsmbw-w1); see code/nsmbw/nsmbw_w1.cpp. Every hook is a no-op unless
+@ the map is wii style (hidden point Fy01). The path guards are the framework's (map_guards.hks).
+
+@ 1. World 1's map enemy: EnemyMgr::getProfileID(world, slot) (sub_6021EE50) returns World 2's
+@ Goomba (899) for World 1 slot 1 on a wii World 1, instead of the Piranha Plant (886).
+@ Entry `push {r4, r5, r11, lr}` is position-independent.
+NsmbwW1_goomba:
+ type: hook
+ address: 0x0021EE50
+ symbol: NsmbwW1::profileId(int, int)
+ trampoline: NsmbwW1::profileId_orig(int, int)
+
+@ 2. Diagnostics: RouteMgr::checkMovable (sub_6022AE5C) answers whether Mario may walk from a
+@ point in a direction. When it says no from a level point of a wii map, log the point, direction,
+@ neighbour, its course and whether that course counts as cleared.
+@ Entry `push {r4-r11, lr}` is position-independent.
+NsmbwW1_checkMovable:
+ type: hook
+ address: 0x0022AE5C
+ symbol: NsmbwW1::checkMovable(void*, int*, unsigned int, int)
+ trampoline: NsmbwW1::checkMovable_orig(void*, int*, unsigned int, int)
+
+@ 3. Course slots: the framework's general hook (source/code/framework/course_slots.cpp,
+@ 0x0040E5B0). The port's W106 needs a hidden point Fq05 (Koopatlas DX writes it): course 5
+@ then borrows course 57's entry (W1X0, which the port leaves out).

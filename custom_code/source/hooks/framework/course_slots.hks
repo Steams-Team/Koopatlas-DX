@@ -1,0 +1,8 @@
+@ code/framework/course_slots.cpp. CourseSlot_getIndex(world, course, ura): a course marked
+@ by a point Fq<course> borrows the clear entry of a tracked course the map leaves unused.
+@ Entry `push {r4, r5, r11, lr}` is position-independent. Ledger F0301, F0332, F0337.
+CourseSlots_getIndex:
+  type: hook
+  address: 0x0040E5B0
+  symbol: ModBase::courseSlots::getIndex(unsigned int, unsigned int, int)
+  trampoline: ModBase::courseSlots::getIndex_orig(unsigned int, unsigned int, int)

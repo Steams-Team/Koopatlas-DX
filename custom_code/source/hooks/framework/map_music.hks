@@ -1,0 +1,8 @@
+@ code/framework/map_music.cpp. SndBgmMgr's world map music starter (r0 SndBgmMgr,
+@ r1 track mask, s0 volume): a map with a point Fm01-Fm09 plays that world's part.
+@ Entry: push {r4, r5, r6, lr} / vpush {d8}, position-independent.
+MapMusic_start:
+  type: hook
+  address: 0x0080D540
+  symbol: ModBase::mapMusic::start(void*, unsigned int, float)
+  trampoline: ModBase::mapMusic::start_orig(void*, unsigned int, float)

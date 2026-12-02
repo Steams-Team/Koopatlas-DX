@@ -1,0 +1,7 @@
+# NSMBW World 1 port (patches/nsmbw-w1): functions the hooks call.
+# Addresses are RVAs (VA - 0x60000000). New Super Mario Bros. U Deluxe (Switch) v1.0.0 only.
+# pointRecord/neighbour come from the framework (source/symbols/level/worldmap_paths.sym).
+
+# CourseSelectRouteLib::getCourseNo(MapPos const&) and CourseSelectLib::IsCourseOmoteClear(World, CourseNumber)
+nsmbwgame::courseNo(int*) = 0x001E028C;
+nsmbwgame::courseCleared(unsigned int, unsigned int) = 0x0019AE00;

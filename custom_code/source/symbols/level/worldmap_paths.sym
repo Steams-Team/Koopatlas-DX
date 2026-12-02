@@ -1,0 +1,22 @@
+# World-map path lookups  [modbase/worldmap.h, namespace worldmapgame]
+#
+# Addresses are RVAs (VA - 0x60000000). New Super Mario Bros. U Deluxe (Switch) v1.0.0 only.
+# Used by code/framework/worldmap.cpp, map_guards.cpp and map_pipes.cpp.
+
+# sub_601DFFE4: point handle {world, variant, index} -> runtime point record (104 bytes, neighbours at +0x18; F0272)
+worldmapgame::pointRecord(int*) = 0x001DFFE4;
+# CourseSelectConnectPnt::GetLink (Table6_getEntry): neighbour in direction 0-5, a direction >= 6 reads 0; NULL when none
+worldmapgame::neighbour(void*, unsigned int) = 0x00178694;
+# sub_601C6D90: does a walk end at this point (F0276)
+worldmapgame::isWalkStop(int, int*) = 0x001C6D90;
+
+# CourseSelectPlayer, for the newer pipe trip (code/framework/map_pipes.cpp; ledger F0350)
+# States InDokan (init 0x601C976C) and OutDokan (init 0x601C9AC0), CourseSelectPlayer::changeState
+# (immediate: finalize, then the new state's init), orderEvent_, the wait state (sub_601B3F54) and
+# sub_601E0070 (direction 0-5 to a neighbour).
+ModBase::mapPipes::stateInDokan = 0x00C8AA28;
+ModBase::mapPipes::stateOutDokan = 0x00C8AA4C;
+ModBase::mapPipes::changeState(unsigned char*, unsigned char*) = 0x001B1FA4;
+ModBase::mapPipes::orderEvent(unsigned char*, int, int) = 0x001863B8;
+ModBase::mapPipes::toWait(unsigned char*) = 0x001B3F54;
+ModBase::mapPipes::direction(int const*, int const*) = 0x001E0070;

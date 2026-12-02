@@ -1,0 +1,14 @@
+# Game addresses the world-map code uses outside the world-map tables
+# (taken from nsmbud-reverse source/symbols: audio/sound.sym, level/level.sym, nintendo/nn.sym).
+#
+# Addresses are RVAs (VA - 0x60000000). New Super Mario Bros. U Deluxe (Switch) v1.0.0 only.
+
+# Sound: map_music.cpp (the scene label table and the sound archive lookup for custom songs)
+BgmSceneLabels = 0x00C28190;
+SoundSystem::getSoundArchive() = 0x00807560;
+SoundSystem::instance = 0x00CC6AF8;
+nn::atk::SoundArchive::GetItemId(char const*) const = 0x008A9A4C;
+
+# Level: map_guards.cpp (the level entry guard)
+Level::getArea(unsigned int) = 0x00727C60;
+Level::instance = 0x00CBD89C;

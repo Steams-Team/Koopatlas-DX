@@ -1,0 +1,7 @@
+@ code/framework/map_speed.cpp. CourseSelectPlayer::initMove_ stores the segment's move
+@ speed at player +0xC8 (vstr s16, [r4, #0xc8]); the call stores it times the path's
+@ factor (hidden points Fv<2 digits>).
+MapSpeed_store:
+ type: call
+ address: 0x001D59FC
+ symbol: mapSpeedStoreR4

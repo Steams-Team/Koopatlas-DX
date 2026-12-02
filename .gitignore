@@ -3,6 +3,7 @@ Next Update/
 # builds
 dist/
 build/
+.venv-build/
 engine_src/bin/
 engine_src/obj/
 # caches
@@ -15,3 +16,5 @@ CUSTOM-CODE-PLAN.md
 samples/SMWsample.kdxmap
 # third-party source, cloned per engine_src/BUILD.md
 engine_src/BfresLibrary/
+# the game NSO for custom_code builds (never commit game files)
+custom_code/source/nso/

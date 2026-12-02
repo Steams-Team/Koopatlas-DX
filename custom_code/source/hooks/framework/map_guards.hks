@@ -1,0 +1,33 @@
+@ code/framework/map_guards.cpp. World-map reads the game does unchecked; each guard acts only
+@ where the game would crash. Ledger F0274-F0277, F0281.
+
+@ CourseSelectPlayer::getMoveNextPoint_: steps to a neighbour without checking it (main+0x1D8500).
+@ Entry `push {r4-r8, lr}` is position-independent.
+MapGuard_pathStep:
+  type: hook
+  address: 0x001D84D4
+  symbol: ModBase::mapGuards::pathStep(void*, int*, unsigned int, int*)
+  trampoline: ModBase::mapGuards::pathStep_orig(void*, int*, unsigned int, int*)
+
+@ Mario's walk-length loop (0x601C6F7C): its `bl isWalkStop` (0x601C6D90). After a guarded step
+@ the walk ends at that point instead of stepping from the same bend for ever.
+MapGuard_walkStops:
+  type: call
+  address: 0x001C71C0
+  symbol: ModBase::mapGuards::walkStops(int, int*)
+
+@ CourseSelectPlayer::calcCameraPoint_: reads a neighbour unchecked (main+0x1C6C54).
+@ Entry `push {r4-r10, lr}` is position-independent.
+MapGuard_walkEnd:
+  type: hook
+  address: 0x001C6C14
+  symbol: ModBase::mapGuards::walkEnd(int*, int*, unsigned int)
+  trampoline: ModBase::mapGuards::walkEnd_orig(int*, int*, unsigned int)
+
+@ WorldMgr::onAreaChange: enters an area the course may not have (main+0x40D33C).
+@ Entry `push {r4, lr}` is position-independent (the pc-relative load after it is not replayed).
+MapGuard_levelEntry:
+  type: hook
+  address: 0x0040D310
+  symbol: ModBase::mapGuards::levelEntry(unsigned char*)
+  trampoline: ModBase::mapGuards::levelEntry_orig(unsigned char*)

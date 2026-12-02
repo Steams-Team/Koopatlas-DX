@@ -1,15 +1,33 @@
 # -*- mode: python ; coding: utf-8 -*-
+# The one build recipe for Windows and Linux: BUILD_WINDOWS_EXE.bat and BUILD_LINUX.sh both run
+#   python -m PyInstaller --noconfirm --clean KoopatlasDX.spec
+# (never PyInstaller with command-line options: those write a new .spec and drop the data files below).
+import sys
 from PyInstaller.utils.hooks import collect_submodules
 
-hiddenimports = ['OpenGL.platform.win32', 'OpenGL.arrays.numpymodule']
+WINDOWS = sys.platform.startswith("win")
+
+hiddenimports = ['OpenGL.arrays.numpymodule']
+hiddenimports += ['OpenGL.platform.win32'] if WINDOWS else ['OpenGL.platform.glx', 'OpenGL.platform.egl']
 hiddenimports += collect_submodules('kdx')
+
+# FastYZ (Yaz0) for this system; without it Koopatlas DX falls back to its slower Python compressor
+binaries = [('kdx/fastyz/fastyz_win64.dll', 'kdx/fastyz')] if WINDOWS else [('kdx/fastyz/libfastyz.so', 'kdx/fastyz')]
+
+# Data the code finds next to its own modules (Path(__file__).parent / ...):
+#   kdx/engine           the model writer (.NET; the same files run on Windows and Linux with the .NET runtime)
+#   kdx/terrain_presets  the terrain builder's shipped styles
+datas = [('kdx/engine', 'kdx/engine'),
+         ('kdx/terrain_presets', 'kdx/terrain_presets'),
+         ('kdx/fastyz/LICENSE', 'kdx/fastyz'),
+         ('kdx/shader/LICENSE-Ryujinx.txt', 'kdx/shader')]
 
 
 a = Analysis(
     ['koopatlasdx.py'],
     pathex=[],
-    binaries=[('kdx/fastyz/fastyz_win64.dll', 'kdx/fastyz')],
-    datas=[],
+    binaries=binaries,
+    datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

@@ -14,7 +14,16 @@ game files you opened are never modified.
 4. The **Worlds** panel lists every world with its name (W1 — Acorn Plains, …). Double-click one to open it.
    *File > Open a file by hand…* (Ctrl+Shift+O) still opens any world archive from anywhere.
 
-`BUILD_WINDOWS_EXE.bat` makes a stand-alone `dist\KoopatlasDX\KoopatlasDX.exe`.
+`BUILD_WINDOWS_EXE.bat` makes a stand-alone `dist\KoopatlasDX\KoopatlasDX.exe`. Run the one in `dist`. The script removes PyInstaller's scratch copy in `build` and opens `dist\KoopatlasDX`. An old shortcut to `build\KoopatlasDX\KoopatlasDX.exe` fails with "Failed to load Python DLL". On Linux, `./BUILD_LINUX.sh` makes `dist/KoopatlasDX/KoopatlasDX` and lists any system libraries the window still needs. Both build from `KoopatlasDX.spec`, which bundles the model writer and the terrain styles. Exporting needs the .NET 8 runtime on either system.
+
+`custom_code/` holds the game code behind the world-map features as sweet-dx source:
+- map styles (Fy01 Wii, Fy02 Newer) and Newer pipes
+- map music and path speed
+- more levels per world
+- crash guards
+- the NSMBW World 1 fixes
+
+To build it you need your own game NSO; see `custom_code/README.md`.
 
 ## What's new in 0.17.0: a terrain builder for 3D worlds
 **World models › Terrain** (next to Shapes, Added objects and Textures) builds islands into the open world, whether a vanilla world or a world file you picked. The islands are one added object called *Terrain*. It goes into the ground model and is exported with the world. The sea is off there, because the world has its own. In the World Maker, the same builder is in the **Terrain** side tab, with a **Terrain builder** row on the 3D world's toolbar, and the islands are the map's 3D ground.
